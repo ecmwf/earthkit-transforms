@@ -1170,6 +1170,19 @@ def test_rasterize_longitude_conventions_repeated_meridian():
     assert mask_array.sum() == 30
     assert mask_array.sel(longitude=[0.0, 360.0], latitude=50.0).values.tolist() == [1, 1]
 
+    # narrow boxes wholly inside [-2.5, 362.5] must still mask both 0 and 360
+    for narrow in (
+        Polygon.from_bounds(-1.0, 47.5, 1.0, 52.5),
+        Polygon.from_bounds(359.0, 47.5, 361.0, 52.5),
+    ):
+        narrow_mask = _spatial.rasterize([narrow], da.coords)
+        assert narrow_mask.sum() == 2
+        assert narrow_mask.sel(longitude=[0.0, 360.0], latitude=50.0).values.tolist() == [1, 1]
+
+    # shapes away from the repeated meridian are still left untouched
+    interior = LON_CONVENTION_SHAPES.geometry[2]
+    assert _spatial._shapes_to_longitude_window([interior], da.coords["longitude"], regular=True)[0] is interior
+
 
 def test_mask_contains_points_longitude_conventions():
     da_0_360, da_180 = _longitude_convention_data()
@@ -1178,3 +1191,59 @@ def test_mask_contains_points_longitude_conventions():
         mask_180 = _spatial.mask_contains_points([shape], da_180.coords)
         assert mask_0_360.sum() == count
         xr.testing.assert_equal(_to_180(mask_0_360).fillna(0), mask_180.fillna(0))
+
+
+def test_mask_contains_points_repeated_meridian_narrow_box():
+    da = xr.DataArray(
+        np.ones((3, 73)),
+        dims=["latitude", "longitude"],
+        coords={"latitude": np.array([45.0, 50.0, 55.0]), "longitude": np.arange(0.0, 361.0, 5.0)},
+    )
+    narrow = Polygon.from_bounds(-1.0, 47.5, 1.0, 52.5)
+    mask_array = _spatial.mask_contains_points([narrow], da.coords)
+    assert mask_array.sum() == 2
+    assert mask_array.sel(longitude=[0.0, 360.0], latitude=50.0).values.tolist() == [1.0, 1.0]
+
+
+def test_projected_coordinates_not_wrapped():
+    x = xr.DataArray(
+        np.arange(1000.0, 2001.0, 100.0),
+        dims=["x"],
+        attrs={"standard_name": "projection_x_coordinate", "units": "m"},
+    )
+    y = xr.DataArray(
+        np.arange(1000.0, 1501.0, 100.0),
+        dims=["y"],
+        attrs={"standard_name": "projection_y_coordinate", "units": "m"},
+    )
+    da = xr.DataArray(np.ones((y.size, x.size)), dims=["y", "x"], coords={"y": y, "x": x})
+    # extends west of x_min=1000; 360-degree wrapping would spuriously translate it to 1260..1510
+    rect = Polygon.from_bounds(900.0, 1050.0, 1150.0, 1350.0)
+
+    mcp_mask = _spatial.mask_contains_points([rect], da.coords, lat_key="y", lon_key="x")
+    assert mcp_mask.sum() == 6
+    assert np.isnan(mcp_mask.sel(x=[1300.0, 1400.0, 1500.0])).all()
+
+    if rasterio_available:
+        rast_mask = _spatial.rasterize([rect], da.coords, lat_key="y", lon_key="x")
+        assert rast_mask.sum() == 6
+        assert (rast_mask.sel(x=[1300.0, 1400.0, 1500.0]) == 0).all()
+
+        gdf = gpd.GeoDataFrame(geometry=[rect])
+        masked = spatial.mask(da, gdf, chunk=False)
+        assert masked.count().item() == 6
+        assert masked.sel(x=[1300.0, 1400.0, 1500.0]).isnull().all()
+
+    # projected coordinates with small numeric values (e.g. km) are also left unwrapped
+    x_km = xr.DataArray(
+        np.arange(0.0, 100.0, 10.0),
+        dims=["x"],
+        attrs={"standard_name": "projection_x_coordinate", "units": "km"},
+    )
+    y_km = xr.DataArray(
+        np.arange(0.0, 50.0, 10.0),
+        dims=["y"],
+        attrs={"standard_name": "projection_y_coordinate", "units": "km"},
+    )
+    da_km = xr.DataArray(np.ones((y_km.size, x_km.size)), dims=["y", "x"], coords={"y": y_km, "x": x_km})
+    assert not _spatial._is_geographic_longitude(da_km.coords, "y", "x")
