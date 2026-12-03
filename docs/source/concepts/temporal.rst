@@ -128,7 +128,7 @@ introduction to the FFT support in **earthkit-transforms** and the full list of 
 with the other temporal methods, the time dimension is automatically detected from the metadata
 of the data object and can be overridden with the `time_dim` parameter. The general behaviours
 described on that page — native-backend execution, laziness under dask, precision preservation,
-the moving of the transformed dimension to the **end** of the result, the passing through of
+the transformed dimension keeping its position in the result, the passing through of
 ``Dataset`` variables that lack the time dimension, the propagation of ``NaN`` across the
 transformed axis, and the single-chunk requirement for the time dimension under dask — all apply
 here too.
