@@ -243,7 +243,7 @@ def _transpose_like(
 
     if isinstance(result, xr.Dataset):
         return result.assign({name: _reorder(result[name], source[name].dims) for name in result.data_vars})
-    return _reorder(result, source.dims)
+    return _reorder(result, tuple(source.dims))
 
 
 def _forward_1d(
