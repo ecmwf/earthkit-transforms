@@ -221,6 +221,31 @@ def _resolve_per_dim(value: T.Any, dims: list[str]) -> list:
     return value
 
 
+def _transpose_like(
+    result: xr.Dataset | xr.DataArray,
+    source: xr.Dataset | xr.DataArray,
+    renames: T.Mapping[str, str],
+) -> xr.Dataset | xr.DataArray:
+    """Give each variable of ``result`` the dimension order of the matching variable of ``source``.
+
+    ``xr.apply_ufunc`` moves the core dimensions to the end of the result. This puts each transformed
+    dimension back where it was in the input, under its new name where it was renamed
+    (``renames`` maps the input dimension to the output dimension). The reordering is a transpose,
+    so the data is not copied; it only restores the memory layout of the input.
+    """
+
+    def _reorder(array: xr.DataArray, source_dims: tuple[T.Hashable, ...]) -> xr.DataArray:
+        order = tuple(renames.get(str(d), d) for d in source_dims)
+        # Variables passed through untransformed keep their dimensions, anything else is left alone
+        if len(order) != array.ndim or set(order) != set(array.dims):
+            return array
+        return array.transpose(*order)
+
+    if isinstance(result, xr.Dataset):
+        return result.assign({name: _reorder(result[name], source[name].dims) for name in result.data_vars})
+    return _reorder(result, source.dims)
+
+
 def _forward_1d(
     dataarray: xr.Dataset | xr.DataArray,
     dim: str,
@@ -255,6 +280,7 @@ def _forward_1d(
         dask="allowed",
         on_missing_core_dim="copy",
     )
+    result = _transpose_like(result, dataarray, {dim: freq_dim})
     result = result.assign_coords({freq_dim: freqs})
     result[freq_dim].attrs.update(_frequency_attrs(dim, n_in, spacing_units))
     return result
@@ -301,6 +327,7 @@ def _inverse_1d(
         dask="allowed",
         on_missing_core_dim="copy",
     )
+    result = _transpose_like(result, dataarray, {dim: output_dim})
     if output_coord is not None:
         result = result.assign_coords({output_dim: output_coord})
     return result
@@ -352,6 +379,7 @@ def _forward_nd(
         dask="allowed",
         on_missing_core_dim="copy",
     )
+    result = _transpose_like(result, dataarray, dict(zip(dims, out_dims)))
     for out_dim, freq, src_dim, src_size, units in zip(out_dims, freqs, dims, s_list, spacing_units):
         result = result.assign_coords({out_dim: freq})
         result[out_dim].attrs.update(_frequency_attrs(src_dim, src_size, units))
@@ -412,6 +440,7 @@ def _inverse_nd(
         dask="allowed",
         on_missing_core_dim="copy",
     )
+    result = _transpose_like(result, dataarray, dict(zip(dims, out_dims)))
     if output_coords is not None:
         result = result.assign_coords({k: v for k, v in output_coords.items() if k in out_dims})
     return result
@@ -468,8 +497,7 @@ def fft(
 
     Notes
     -----
-    Variables of a Dataset that do not have ``dim`` are passed through untransformed. The
-    transformed dimension becomes the last dimension of the result.
+    Variables of a Dataset that do not have ``dim`` are passed through untransformed.
 
     """
     return _forward_1d(dataarray, dim, "fft", "fftfreq", n, freq_dim, sample_spacing, sample_spacing_units, norm, xp)
