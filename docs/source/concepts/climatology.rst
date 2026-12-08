@@ -31,6 +31,21 @@ and/or the `frequency` parameter.
       :no-index:
 
 
+**Daily climatologies and leap years**
+
+A daily climatology groups the days by day of the year by default (``frequency="dayofyear"``).
+The day of the year of a calendar date after February is one higher in a leap year, so each of
+those groups mixes two neighbouring dates: day 61 is 2 March in most years and 1 March in leap
+years. To group the days by calendar date instead, use ``frequency="calendarday"``, which numbers
+each day as in a leap year: 29 February is day 60 and 1 March is day 61 in every year::
+
+    climatology.daily_mean(dataarray, frequency="calendarday")
+
+The climatology of 29 February is then calculated from a quarter as many days as the others. With
+``leap_day="interpolate"`` it is the mean of the climatologies of 28 February and 1 March instead.
+`climatology.anomaly` compares each day with the climatology of its calendar date when it is
+given such a climatology.
+
 The convenience methods are all documented in the API reference guide:
 :doc:`../autodocs/earthkit.transforms.climatology`, and users are advised
 to refer to the notebook examples.

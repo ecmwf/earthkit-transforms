@@ -52,13 +52,14 @@ _PANDAS_FREQUENCIES = {
 _PANDAS_FREQUENCIES_R = {
     **{v: k for k, v in _PANDAS_FREQUENCIES.items()},
     # Add some additional aliases for reverse mapping
-    **{"month_start": "MS", "month_end": "ME", "week": "W", "day": "D"},
+    **{"month_start": "MS", "month_end": "ME", "week": "W", "day": "D", "calendarday": "D"},
 }
 
 #: The maximum limit of climatology time groups
 _BIN_MAXES = {
     "hour": 24,
     "dayofyear": 366,
+    "calendarday": 366,
     "weekofyear": 53,
     "month": 12,
     "season": 4,
@@ -172,7 +173,10 @@ def time_dim_decorator(func):
 GROUPBY_KWARGS = ["frequency", "bin_widths"]
 
 _INVALID_CLIMATOLOGY_FREQUENCIES = ["day"]
-VALID_CLIMATOLOGY_FREQUENCIES = ["dayofyear", "week", "weekofyear", "month"]
+VALID_CLIMATOLOGY_FREQUENCIES = ["dayofyear", "calendarday", "week", "weekofyear", "month"]
+
+#: The number of days before each month of a leap year
+_DAYS_BEFORE_MONTH = np.array([0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335])
 
 
 def groupby_kwargs_decorator(func: T.Callable | None = None, *, climatology: bool = False):
@@ -777,6 +781,23 @@ def _pandas_frequency_and_bins(
     return freq, bins
 
 
+def calendar_day(time: xr.DataArray) -> xr.DataArray:
+    """Return the day of the year that each time has in a leap year.
+
+    Unlike the day of the year, this number is the same for a calendar date in every year:
+    1 March is always day 61, and 29 February is day 60.
+    """
+    values = _DAYS_BEFORE_MONTH[time.dt.month.values - 1] + time.dt.day.values
+    return xr.DataArray(values, coords=time.coords, dims=time.dims, name="calendarday")
+
+
+def _time_group(dataarray: xr.Dataset | xr.DataArray, time_dim: str, frequency: str) -> str | xr.DataArray:
+    """Return what to group ``dataarray`` by for a time frequency."""
+    if frequency == "calendarday":
+        return calendar_day(dataarray[time_dim])
+    return f"{time_dim}.{frequency}"
+
+
 def groupby_time(
     dataarray: xr.Dataset | xr.DataArray,
     frequency: str | None = None,
@@ -791,7 +812,8 @@ def groupby_time(
         The data object to group.
     frequency : str, optional
         The time frequency to group by (e.g. ``'month'``, ``'dayofyear'``,
-        ``'weekofyear'``). If not provided, it is inferred from the data.
+        ``'weekofyear'``), or ``'calendarday'`` for the day of the year numbered by
+        calendar date (see :func:`calendar_day`). If not provided, it is inferred from the data.
     bin_widths : int, optional
         Width of bins to use when grouping. If provided, :func:`groupby_bins`
         is used instead of a simple ``groupby``.
@@ -823,7 +845,7 @@ def groupby_time(
         grouped_data = groupby_bins(dataarray, _frequency, bin_widths, time_dim=time_dim)
     else:
         try:
-            grouped_data = dataarray.groupby(f"{time_dim}.{_frequency}")
+            grouped_data = dataarray.groupby(_time_group(dataarray, time_dim, _frequency))
         except AttributeError:
             raise ValueError(
                 f"Invalid frequency '{frequency}' - see xarray documentation for a full list of valid frequencies."
@@ -868,7 +890,7 @@ def groupby_bins(
         max_value = _BIN_MAXES[frequency]
         bin_widths = list(range(0, max_value + 1, bin_widths))
     try:
-        grouped_data = dataarray.groupby_bins(f"{time_dim}.{frequency}", bin_widths)
+        grouped_data = dataarray.groupby_bins(_time_group(dataarray, time_dim, frequency), bin_widths)
     except AttributeError:
         raise ValueError(
             f"Invalid frequency '{frequency}' - see xarray documentation for a full list of valid frequencies."
