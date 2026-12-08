@@ -341,15 +341,17 @@ def standard_weights(dataarray: xr.DataArray, weights: str, **kwargs):
     dataarray : xarray.DataArray
         The data object for which to compute weights.
     weights : str
-        Name of the weighting method. Currently accepted values: ``'latitude'`` or ``'lat'``.
+        Name of the weighting method. Currently accepted values: ``'latitude'`` or ``'lat'``,
+        and ``'days_in_month'`` for the number of days in the calendar month of each time step.
     **kwargs
         Additional keyword arguments passed to the underlying weighting function
-        (e.g. ``lat_key`` to override the detected latitude coordinate name).
+        (e.g. ``lat_key`` to override the detected latitude coordinate name, or ``time_dim``
+        to override the detected time dimension).
 
     Returns
     -------
     xarray.DataArray
-        Weights array compatible with the spatial coordinates of ``dataarray``.
+        Weights array compatible with the coordinates of ``dataarray``.
 
     Raises
     ------
@@ -357,6 +359,10 @@ def standard_weights(dataarray: xr.DataArray, weights: str, **kwargs):
         If ``weights`` is not a recognised weighting method.
 
     """
+    if weights == "days_in_month":
+        time_dim = kwargs.get("time_dim") or get_dim_key(dataarray, "t")
+        return dataarray[time_dim].dt.days_in_month
+
     if weights in ["latitude", "lat"]:
         lat_weight_kwargs = {key: value for key, value in kwargs.items() if key in ["lat_key"]}
         return latitude_weights(dataarray, **lat_weight_kwargs)

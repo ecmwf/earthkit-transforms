@@ -185,6 +185,9 @@ def rolling_reduce(dataarray: xr.Dataset | xr.DataArray, *_args, **kwargs) -> xr
     how_dropna : str or None
         Determine if dimension is removed from the output when we have at least one NaN or
         all NaN. **how_dropna** can be None, 'any' or 'all'. Default is 'any'.
+    weights : str or xarray.DataArray
+        Weights for a weighted mean over each window, either a recognised method
+        ('latitude' or 'days_in_month') or an array of weights. Only valid with `how_reduce='mean'`.
     **kwargs :
         Any kwargs that are compatible with the select `how_reduce` method.
 
@@ -204,7 +207,7 @@ def rolling_reduce(dataarray: xr.Dataset | xr.DataArray, *_args, **kwargs) -> xr
 
 
 def _rolling_reduce_dataarray(
-    dataarray: xr.DataArray, how_reduce="mean", how_dropna=None, chunk=True, **kwargs
+    dataarray: xr.DataArray, how_reduce="mean", how_dropna=None, chunk=True, weights=None, **kwargs
 ) -> xr.DataArray:
     """Return reduced data using a moving window over which to apply the reduction.
 
@@ -229,6 +232,9 @@ def _rolling_reduce_dataarray(
         all NaN. **how_dropna** can be None, 'any' or 'all'. Default is None.
     chunk: bool
         If True, the dataarray is chunked before the rolling operation.
+    weights : str or xarray.DataArray
+        Weights for a weighted mean over each window, either a recognised method
+        ('latitude' or 'days_in_month') or an array of weights. Only valid with `how_reduce='mean'`.
     **kwargs :
         Any kwargs that are compatible with the select `how_reduce` method.
 
@@ -252,18 +258,34 @@ def _rolling_reduce_dataarray(
 
     # Any kwargs left after above reductions are kwargs for reduction method
     reduce_kwargs = kwargs
-    # Create rolling groups:
-    data_rolling = dataarray.rolling(**rolling_kwargs)
-
     reduce_kwargs.setdefault("how", how_reduce)
-    # TODO: remove type ignore when xarray puts types in stable location
-    data_windowed = _reduce_dataarray(data_rolling, xp=xp, **reduce_kwargs)  # type: ignore
+    if weights is not None:
+        if reduce_kwargs["how"] != "mean":
+            raise NotImplementedError("weights are only supported for a rolling mean (how_reduce='mean').")
+        if isinstance(weights, str):
+            weights = _tools.standard_weights(dataarray, weights)
+        data_windowed = _weighted_mean(dataarray, weights, lambda data: data.rolling(**rolling_kwargs).sum())
+    else:
+        # Create rolling groups:
+        data_rolling = dataarray.rolling(**rolling_kwargs)
+
+        # TODO: remove type ignore when xarray puts types in stable location
+        data_windowed = _reduce_dataarray(data_rolling, xp=xp, **reduce_kwargs)  # type: ignore
 
     data_windowed = _dropna(data_windowed, window_dims, how_dropna)
 
     data_windowed.attrs.update(dataarray.attrs)
 
     return data_windowed
+
+
+def _weighted_mean(dataarray, weights, total: T.Callable):
+    """Weighted mean of each group that `total` sums over, ignoring the weights of missing values."""
+    with xr.set_options(keep_attrs=True):
+        result = total(dataarray * weights) / total(dataarray.notnull() * weights)
+    if isinstance(dataarray, xr.DataArray):
+        result = result.rename(dataarray.name)
+    return result
 
 
 def _dropna(data, dims, how):
@@ -287,6 +309,7 @@ def resample(
     how_kwargs: dict[str, T.Any] | None = None,
     how_label: str | None = None,
     extra_reduce_dims: str | list[str] | None = None,
+    weights: None | str | xr.DataArray = None,
     **kwargs,
 ) -> xr.Dataset | xr.DataArray:
     """Resample dataarray to a user-defined frequency using a user-defined "how" method.
@@ -314,6 +337,9 @@ def resample(
         Extra dimensions to reduce over in addition to the resampling dimension.
         These dimensions will be reduced over using the same `how` method as the resampling dimension.
         Default is None (no extra dimensions).
+    weights : str or xarray.DataArray
+        Weights for a weighted mean over each resampling period, either a recognised method
+        ('latitude' or 'days_in_month') or an array of weights. Only valid with `how='mean'`.
     **kwargs
         Keyword arguments to be passed to :func:`resample`. Defaults have been set as:
         `{"skipna": True}`
@@ -341,8 +367,18 @@ def resample(
     # Translate and xarray frequencies to pandas language:
     frequency = _tools._PANDAS_FREQUENCIES_R.get(frequency, frequency)
     kwargs[time_dim] = frequency
-    _resample = dataarray.resample(skipna=skipna, **kwargs)
-    result = _resample.__getattribute__(how)(*how_args, dim=[time_dim] + _extra_reduce_dims, **how_kwargs)
+    reduce_dims = [time_dim] + _extra_reduce_dims
+    if weights is not None:
+        if how != "mean":
+            raise NotImplementedError("weights are only supported for a resampled mean (how='mean').")
+        if isinstance(weights, str):
+            weights = _tools.standard_weights(dataarray, weights, time_dim=time_dim)
+        result = _weighted_mean(
+            dataarray, weights, lambda data: data.resample(**kwargs).sum(dim=reduce_dims, skipna=skipna)
+        )
+    else:
+        _resample = dataarray.resample(skipna=skipna, **kwargs)
+        result = _resample.__getattribute__(how)(*how_args, dim=reduce_dims, **how_kwargs)
 
     result = how_label_rename(result, how_label=how_label)
 

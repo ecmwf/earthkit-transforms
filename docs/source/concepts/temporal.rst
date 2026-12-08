@@ -85,6 +85,23 @@ in the API reference guide: :doc:`../autodocs/earthkit.transforms.temporal`:
 - `temporal.monthly_std`
 
 
+**Weighted means**
+
+Means over time steps of unequal length, such as an annual mean of monthly means, should weight
+each time step by its length. The `weights` parameter of `temporal.reduce` and
+`temporal.rolling_reduce` takes an array of weights along the time dimension, or
+`"days_in_month"` to weight each time step by the number of days in its calendar month::
+
+    # Annual means of monthly means, each month weighted by its number of days
+    temporal.reduce(monthly_means, frequency="YS", weights="days_in_month")
+
+    # Rolling 3-month means of monthly means
+    temporal.rolling_reduce(monthly_means, window_length=3, weights="days_in_month")
+
+Missing values do not contribute to a weighted mean, and neither do their weights. Weights are
+only supported for means.
+
+
 Rate calculations
 ^^^^^^^^^^^^^^^^^
 
