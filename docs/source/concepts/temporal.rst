@@ -4,7 +4,8 @@ Temporal computations
 The :doc:`../autodocs/earthkit.transforms.temporal` module includes methods
 for transforming data with respect to the temporal coordinate(s).
 This includes aggregating the data in time dimension to a single value,
-daily values, or monthly values and calculating rates from accumulated data.
+daily values, or monthly values, calculating rates from accumulated data and ranking
+the data in time.
 
 Specifying the time dimension
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -113,6 +114,33 @@ The options are:
 .. dropdown:: Show API documentation for ``accumulation_to_rate``
 
    .. autofunction:: earthkit.transforms.temporal.accumulation_to_rate
+      :no-index:
+
+
+Ranks and records
+^^^^^^^^^^^^^^^^^
+
+`temporal.rank` ranks each time step among all the time steps of a data object, at each grid
+point if the data is gridded. Rank 1 is the highest value, or the lowest with `ascending=True`,
+so a record is a time step with rank 1::
+
+    # The rank of each year, from the warmest
+    ranks = temporal.rank(annual_means)
+    warmest_years = ranks == 1
+
+Use the `frequency` parameter to rank each time step among those of the same calendar period
+only, for example each month among the same months of all years::
+
+    temporal.rank(monthly_means, frequency="month")
+
+Equal values share a rank, and the ranks after them are skipped: the values 3, 5, 5, 1 have the
+ranks 3, 1, 1, 4. With the `tolerance` parameter, values that differ by less than the tolerance
+are tied as well, because a value then only counts as higher than another if it is higher by at
+least the tolerance. Missing values have no rank.
+
+.. dropdown:: Show API documentation for ``rank``
+
+   .. autofunction:: earthkit.transforms.temporal.rank
       :no-index:
 
 

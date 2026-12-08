@@ -54,6 +54,7 @@ from ._fourier import (
     rfft,
     rfftfreq,
 )
+from ._rank import rank
 from ._rates import accumulation_to_rate, deaccumulate
 
 __all__ = [
@@ -82,6 +83,7 @@ __all__ = [
     "standardise_time",
     "accumulation_to_rate",
     "deaccumulate",
+    "rank",
     "fft",
     "ifft",
     "rfft",
