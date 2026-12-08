@@ -13,6 +13,7 @@
 
 import typing as T
 
+import numpy as np
 import xarray as xr
 from earthkit.utils.decorators import format_handler
 
@@ -919,6 +920,43 @@ def _climatology_dataarray(
     return climatology_da
 
 
+def _climatology_of_time_steps(
+    dataarray: xr.DataArray,
+    climatology_da: xr.DataArray,
+    clim_freq: str,
+    time_dim: str,
+    chunks: dict | None = None,
+) -> xr.DataArray:
+    """Return the climatology of each time step of the data, from a climatology grouped by `clim_freq`.
+
+    The climatology of each time step's group is selected in one step, as groupby arithmetic creates a
+    task for every few time steps when the data or the climatology is lazily loaded. Points and groups
+    that the climatology does not cover are given missing values. `chunks` gives the chunks of the
+    dimensions of the climatology that the data does not have.
+    """
+    _, climatology_da = xr.align(dataarray, climatology_da, join="left", copy=False)
+    group = _tools._time_group(dataarray, time_dim, clim_freq)
+    groups = dataarray[group] if isinstance(group, str) else group
+    climatology_da = climatology_da.reindex({clim_freq: np.unique(groups.values)})
+    # If either is lazily loaded, so is the selection, with the chunks of the data: an eager selection
+    # would hold a climatology the size of lazily loaded data in memory
+    lazy = dataarray.chunks is not None or climatology_da.chunks is not None
+    if lazy:
+        data_chunks = {dim: sizes for dim, sizes in dataarray.chunksizes.items() if dim in climatology_da.dims}
+        # A selection has time chunks the size of the chunks of groups it is made from, so the groups
+        # are chunked like the time steps, rather than leaving a chunk for every few time steps
+        time_chunks = [size for dim in groups.dims for size in dataarray.chunksizes.get(dim, ())]
+        group_chunks = int(np.max(time_chunks, initial=0)) or -1
+        climatology_da = climatology_da.chunk({**(chunks or {}), **data_chunks, clim_freq: group_chunks})
+    # Select with the group labels alone and give the selection the time coordinate of the data,
+    # so that the other coordinates of the data cannot conflict with those of the climatology
+    climatology_da = climatology_da.sel({clim_freq: xr.Variable(groups.dims, groups.data)})
+    climatology_da = climatology_da.assign_coords({time_dim: dataarray[time_dim].variable})
+    if lazy:
+        climatology_da = climatology_da.chunk({dim: dataarray.chunksizes.get(dim, "auto") for dim in groups.dims})
+    return climatology_da
+
+
 def _update_anomaly_array(anomaly_array, original_array, var_name, name_tag, update_attrs, how_label=None):
     if how_label is not None:
         var_name = f"{var_name}_{how_label}"
@@ -1028,3 +1066,114 @@ def auto_anomaly(
     )
 
     return anomaly(dataarray, climatology, *_args, relative=relative, **_kwargs)
+
+
+@format_handler()
+def quantile_categories(
+    dataarray: xr.Dataset | xr.DataArray,
+    climatology: xr.Dataset | xr.DataArray,
+    **_kwargs,
+) -> xr.Dataset | xr.DataArray:
+    """Categorise data by the climatological quantiles it falls between.
+
+    Each value is assigned the number of climatological quantiles that it is greater than or equal to,
+    so `N` quantiles give the categories `0`, below the lowest quantile, to `N`, at or above the highest
+    quantile. A value equal to a quantile falls in the category above it. For example, the terciles
+    give the below-normal, near-normal and above-normal categories `0`, `1` and `2`.
+
+    Parameters
+    ----------
+    dataarray : xarray.DataArray
+        The DataArray to categorise. Must contain a time dimension indicated by time_dim
+        if the climatology is grouped by a time frequency.
+    climatology : xarray.DataArray
+        Reference climatological quantiles against which the data is categorised, with a
+        `quantile` or `percentile` dimension, as returned by
+        `earthkit.transforms.climatology.quantiles` and `earthkit.transforms.climatology.percentiles`.
+        If the climatology is grouped by `dayofyear`, `week`, `weekofyear` or `month`, each time
+        step is compared with the quantiles of its group.
+    quantile_dim : str (optional)
+        Name of the quantile dimension in the climatology, default behaviour is to use
+        `quantile` or `percentile`.
+    time_dim : str (optional)
+        Name of the time dimension in the data object, default behaviour is to detect the
+        time dimension from the input object
+    climatology_how_tag : str (optional)
+        Tag to identify the climatology variable in the climatology dataset
+    how_label : str (optional)
+        Label to append to the variable name of the categories dataarray
+
+    Returns
+    -------
+    xarray.DataArray
+        The categories, with the dimensions of the input data. Values are missing where the data,
+        or any of the quantiles it is compared with, are missing.
+
+    """
+    if isinstance(dataarray, xr.Dataset):
+        out_ds = xr.Dataset().assign_attrs(dataarray.attrs)
+        for var in dataarray.data_vars:
+            out_da = _quantile_categories_dataarray(dataarray[var], climatology, **_kwargs)
+            out_ds[out_da.name] = out_da
+        return out_ds
+    else:
+        return _quantile_categories_dataarray(dataarray, climatology, **_kwargs)
+
+
+@_tools.time_dim_decorator
+def _quantile_categories_dataarray(
+    dataarray: xr.DataArray,
+    climatology: xr.Dataset | xr.DataArray,
+    time_dim: str | None = None,
+    quantile_dim: str | None = None,
+    climatology_how_tag: str = "",
+    how_label: str | None = None,
+) -> xr.DataArray:
+    """Categorise data by the climatological quantiles it falls between.
+
+    See :func:`quantile_categories` for a description of the parameters.
+    """
+    var_name = dataarray.name
+    climatology_da = _climatology_dataarray(climatology, var_name, climatology_how_tag)
+
+    if quantile_dim is None:
+        quantile_dim = next((dim for dim in ["quantile", "percentile"] if dim in climatology_da.dims), None)
+    if quantile_dim not in climatology_da.dims:
+        raise ValueError(
+            "Could not find the quantile dimension in the climatology, please identify it with `quantile_dim`. "
+            f"Climatology dimensions: {climatology_da.dims}"
+        )
+
+    # The climatology frequency is deduced from the climatology, as for anomalies
+    clim_freq = next(
+        (freq for freq in _tools.VALID_CLIMATOLOGY_FREQUENCIES if freq in climatology_da.dims and freq != quantile_dim),
+        None,
+    )
+    extra_dims = set(climatology_da.dims) - set(dataarray.dims) - {quantile_dim, clim_freq}
+    if extra_dims:
+        raise ValueError(
+            f"The climatology has dimensions which are not in the dataarray: {sorted(map(str, extra_dims))}. "
+            f"Climatologies grouped by time must be grouped by one of: {_tools.VALID_CLIMATOLOGY_FREQUENCIES}"
+        )
+
+    if clim_freq is None:
+        # Keep every point of the data, points without quantiles are categorised as missing
+        _, climatology_da = xr.align(dataarray, climatology_da, join="left", copy=False)
+    else:
+        # The quantiles of each value are compared in one chunk
+        climatology_da = _climatology_of_time_steps(
+            dataarray, climatology_da, clim_freq, str(time_dim), chunks={quantile_dim: -1}
+        )
+
+    at_or_above = dataarray >= climatology_da
+    categories = at_or_above.sum(quantile_dim).where(dataarray.notnull() & climatology_da.notnull().all(quantile_dim))
+
+    if how_label is not None:
+        var_name = f"{var_name}_{how_label}"
+    # Categories have no units, and are no longer the quantity described by the standard_name
+    update_attrs = {k: v for k, v in dataarray.attrs.items() if k not in ["units", "standard_name"]}
+    if "long_name" in update_attrs:
+        update_attrs["long_name"] += " quantile category"
+    categories = categories.rename(var_name)
+    categories.attrs = update_attrs
+    return categories
