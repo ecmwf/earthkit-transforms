@@ -110,6 +110,24 @@ the mean (or a linear trend) before transforming, and applying a window function
 window to taper the ends of the record, both reduce this leakage at the cost of some frequency
 resolution.
 
+.. _fourier-lowpass:
+
+Low-pass filtering
+^^^^^^^^^^^^^^^^^^
+
+`lowpass` removes the variations faster than a cut-off frequency along a dimension. It is an ideal
+filter: the data is transformed with `rfft`, every term above the cut-off is set to zero and the
+rest is transformed back. Like the FFT, it treats the data as periodic along that dimension, which
+suits a daily climatology, whose last day is followed by its first. For example, to smooth a daily
+climatology of 365 values by keeping the variations of up to 12 cycles per year, which is what
+``cdo lowpass,12`` does::
+
+   smooth = ekt.fourier.lowpass(climatology, dim="dayofyear", cutoff=12, sample_spacing=1 / 365)
+
+The cut-off is in the units of the frequency coordinate that `rfft` builds, here cycles per year
+because the sample spacing is given in years. `temporal.lowpass` does the same along the time
+dimension.
+
 API reference
 ^^^^^^^^^^^^^
 
@@ -184,4 +202,9 @@ The full signatures are documented in the API reference,
 .. dropdown:: Show API documentation for ``ifftshift``
 
    .. autofunction:: earthkit.transforms.fourier.ifftshift
+      :no-index:
+
+.. dropdown:: Show API documentation for ``lowpass``
+
+   .. autofunction:: earthkit.transforms.fourier.lowpass
       :no-index:

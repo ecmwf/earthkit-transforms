@@ -51,6 +51,7 @@ from ._fourier import (
     ifftshift,
     ihfft,
     irfft,
+    lowpass,
     rfft,
     rfftfreq,
 )
@@ -92,4 +93,5 @@ __all__ = [
     "rfftfreq",
     "fftshift",
     "ifftshift",
+    "lowpass",
 ]
