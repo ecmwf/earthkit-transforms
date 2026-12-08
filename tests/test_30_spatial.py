@@ -989,6 +989,29 @@ def test_area_to_geodataframe_missing_keys():
         _spatial._area_to_geodataframe({"north": 90, "south": 0})
 
 
+@pytest.mark.parametrize(
+    "grid_longitudes",
+    [np.arange(-180, 180, 30), np.arange(0, 360, 30)],
+    ids=["grid from -180 to 180", "grid from 0 to 360"],
+)
+@pytest.mark.parametrize(
+    "west, east, expected",
+    [(140, -140, [150, 180, 210]), (320, 40, [330, 0, 30]), (-40, -80, [330, *range(0, 271, 30)])],
+    ids=["across the anti-meridian", "across Greenwich", "nearly all the way around"],
+)
+def test_area_with_west_greater_than_east_wraps_around(grid_longitudes, west, east, expected):
+    latitudes = [60, 0, -60]
+    data = xr.DataArray(
+        np.ones((len(latitudes), len(grid_longitudes))),
+        dims=["latitude", "longitude"],
+        coords={"latitude": latitudes, "longitude": grid_longitudes},
+    )
+    result = spatial.mask(data, area={"north": 30, "south": -30, "east": east, "west": west}, chunk=False)
+    inside = result.notnull().squeeze()
+    assert not inside.sel(latitude=[60, -60]).any()
+    assert sorted(inside.longitude[inside.sel(latitude=0)].values % 360) == sorted(expected)
+
+
 def test_reduce_with_area_kwarg():
     """spatial.reduce with area= returns correct result."""
     # SAMPLE_ARRAY: lat=[0,60,90], lon=[0,30,60,90], values = rows of 1,2,3

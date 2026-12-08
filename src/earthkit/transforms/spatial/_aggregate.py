@@ -13,6 +13,7 @@
 
 import functools
 import logging
+import math
 import typing as T
 from copy import deepcopy
 
@@ -297,25 +298,32 @@ def _area_to_geodataframe(area: dict) -> gpd.GeoDataFrame:
     ----------
     area : dict
         Dictionary with keys ``"north"``, ``"south"``, ``"east"``, ``"west"``
-        defining the bounding box.
+        defining the bounding box. If ``west`` is greater than ``east``, the box
+        extends eastward from ``west`` around to ``east``, for example across the
+        anti-meridian.
 
     Returns
     -------
     gpd.GeoDataFrame
-        A GeoDataFrame containing a single bounding-box polygon.
+        A GeoDataFrame containing a single bounding-box geometry.
 
     """
-    from shapely.geometry import box
+    from shapely.geometry import MultiPolygon, box
 
     required_keys = {"north", "south", "east", "west"}
     missing = required_keys - set(area)
     if missing:
         raise ValueError(f"area dictionary is missing required keys: {missing}")
 
-    if area["west"] > area["east"]:
-        raise ValueError("Areas that cross the anti-meridian (where 'west' > 'east') are not currently supported.")
-
-    polygon = box(area["west"], area["south"], area["east"], area["north"])
+    west, south, east, north = (area[key] for key in ("west", "south", "east", "north"))
+    if west > east:
+        west -= 360 * math.floor((west + 180) / 360)
+        east -= 360 * math.floor((east - west) / 360)
+        # The box is repeated 360 degrees apart, so that one copy of each of its parts
+        # lies within the longitudes of a grid from -180 to 180 and of one from 0 to 360.
+        polygon = MultiPolygon([box(west + shift, south, east + shift, north) for shift in (-360, 0, 360)])
+    else:
+        polygon = box(west, south, east, north)
     return gpd.GeoDataFrame(geometry=[polygon])
 
 
@@ -385,9 +393,9 @@ def mask(
         Either ``geodataframe`` or ``area`` must be provided, but not both.
     area : dict, optional
         Dictionary with keys ``"north"``, ``"south"``, ``"east"``, ``"west"``
-        defining a bounding box. Converted to a single-polygon GeoDataFrame
-        internally. Areas that cross the anti-meridian (``west > east``) are
-        not currently supported.
+        defining a bounding box. Converted to a single-geometry GeoDataFrame
+        internally. If ``west`` is greater than ``east``, the box extends eastward
+        from ``west`` around to ``east``, for example across the anti-meridian.
     mask_dim :
         dimension that will be created to accommodate the masked arrays, default is the index
         of the geodataframe
@@ -472,9 +480,9 @@ def reduce(
         Cannot be provided together with ``area``.
     area : dict, optional
         Dictionary with keys ``"north"``, ``"south"``, ``"east"``, ``"west"``
-        defining a bounding box. Converted to a single-polygon GeoDataFrame
-        internally. Areas that cross the anti-meridian (``west > east``) are
-        not currently supported.
+        defining a bounding box. Converted to a single-geometry GeoDataFrame
+        internally. If ``west`` is greater than ``east``, the box extends eastward
+        from ``west`` around to ``east``, for example across the anti-meridian.
     mask_arrays :
         precomputed mask array[s], if provided this will be used instead of creating a new mask.
         They must be on the same spatial grid as the dataarray.

@@ -39,12 +39,17 @@ bounding box:
         ds, area={"north": 60, "south": 30, "east": 40, "west": -10}, how="mean"
     )
 
-The bounding box is converted internally to a single-polygon GeoDataFrame.
+The bounding box is converted internally to a single-geometry GeoDataFrame.
 Providing both ``area`` and ``geodataframe`` raises a ``ValueError``.
 
-.. note::
-   Areas that cross the anti-meridian (where ``west > east``) are not currently
-   supported.
+If ``west`` is greater than ``east``, the box extends eastward from ``west``
+around to ``east``. This is how to define an area that crosses the anti-meridian:
+
+.. code-block:: python
+
+    ekt.spatial.reduce(
+        ds, area={"north": 30, "south": -30, "east": -150, "west": 150}, how="mean"
+    )
 
 
 Specifying the spatial variables
