@@ -15,12 +15,8 @@ on:
     - develop
   workflow_call:
 
+  # Run manually on any branch: gh workflow run ci.yaml --ref <branch>
   workflow_dispatch:
-    inputs:
-      branch:
-        description: "Branch to deploy from"
-        required: true
-        default: "develop"
 
 defaults:
   run:
