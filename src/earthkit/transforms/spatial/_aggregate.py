@@ -665,7 +665,7 @@ def _reduce_dataarray_as_xarray(
     spatial_info = get_spatial_info(dataarray, lat_key=lat_key, lon_key=lon_key)
     # Get spatial info required by mask functions:
     mask_kwargs = {**mask_kwargs, **{key: spatial_info[key] for key in ["lat_key", "lon_key", "regular"]}}
-    requested_all_touched = all_touched or mask_kwargs.get("all_touched", False)
+    requested_all_touched = mask_kwargs.get("all_touched", all_touched)
     if not spatial_info["regular"] and requested_all_touched and mask_arrays is None and geodataframe is not None:
         raise ValueError(
             "all_touched=True is not supported for irregular grids. Use all_touched=False, provide a regular "
