@@ -181,7 +181,7 @@ def _array_mask_iterator(mask_arrays):
 
 def _mask_arrays_dim_index(mask_arrays: list[xr.DataArray]) -> pd.Index | None:
     """Return labels attached by :func:`shapes_to_masks`, if present."""
-    mask_dims = {mask_array.attrs.get(_MASK_DIM_ATTR) for mask_array in mask_arrays}
+    mask_dims = {getattr(mask_array, "attrs", {}).get(_MASK_DIM_ATTR) for mask_array in mask_arrays}
     if len(mask_dims) != 1:
         return None
 
