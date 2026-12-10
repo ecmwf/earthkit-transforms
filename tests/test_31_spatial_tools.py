@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -268,3 +271,31 @@ def test_longitude_shifts(west, east, grid_west, grid_east, expected):
     from earthkit.transforms.spatial._tools import _longitude_shifts
 
     assert _longitude_shifts(west, east, grid_west, grid_east) == expected
+
+
+def test_roll_longitudes_rotation_uses_roll(monkeypatch):
+    """Rotations, the usual case for global grids, are done with xarray's roll rather than by indexing."""
+    calls = []
+    original_roll = xr.Dataset.roll
+
+    def spy(self, *args, **kwargs):
+        calls.append(kwargs.get("shifts", args[0] if args else None))
+        return original_roll(self, *args, **kwargs)
+
+    monkeypatch.setattr(xr.Dataset, "roll", spy)
+    roll_longitudes(GLOBAL_0_360, -180)
+    assert calls == [{"longitude": -18}]
+
+
+def test_import_without_geopandas():
+    """The longitude tools work with the core installation, which does not include geopandas."""
+    code = (
+        "import sys; sys.modules['geopandas'] = None\n"
+        "import numpy as np, xarray as xr\n"
+        "from earthkit.transforms.spatial import roll_longitudes, select_area\n"
+        "ds = xr.Dataset(coords={'latitude': [0.0], 'longitude': np.arange(0.0, 360.0, 10.0)})\n"
+        "assert list(select_area(ds, [10, -20, -10, 20]).longitude.values) == [340, 350, 0, 10, 20]\n"
+        "assert roll_longitudes(ds, -180).longitude.values[0] == 180\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

@@ -43,8 +43,16 @@ The bounding box is converted internally to a single-polygon GeoDataFrame.
 Providing both ``area`` and ``geodataframe`` raises a ``ValueError``.
 
 The bounding box, like any geometry, can use a different longitude convention from the data, e.g.
-``"west": -10`` on data with longitudes from 0 to 360, and an area that crosses the anti-meridian is
-given with ``west`` greater than ``east``, e.g. ``"west": 170, "east": -170``.
+``"west": -10`` on data with longitudes from 0 to 360.
+
+If ``west`` is greater than ``east``, the box extends eastward from ``west`` around to ``east``.
+This is how to define an area that crosses the anti-meridian:
+
+.. code-block:: python
+
+    ekt.spatial.reduce(
+        ds, area={"north": 30, "south": -30, "east": -150, "west": 150}, how="mean"
+    )
 
 
 Longitude conventions

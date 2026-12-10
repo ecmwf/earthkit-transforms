@@ -1225,10 +1225,11 @@ def test_spatial_reduce_longitude_conventions_latitude_weights():
 
 
 @pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
-def test_spatial_mask_longitude_conventions():
+@pytest.mark.parametrize("chunk", [False, True])
+def test_spatial_mask_longitude_conventions(chunk):
     da_0_360, da_180 = _longitude_convention_data()
-    masked_0_360 = spatial.mask(da_0_360, LON_CONVENTION_SHAPES, mask_dim="id", chunk=False)
-    masked_180 = spatial.mask(da_180, LON_CONVENTION_SHAPES, mask_dim="id", chunk=False)
+    masked_0_360 = spatial.mask(da_0_360, LON_CONVENTION_SHAPES, mask_dim="id", chunk=chunk)
+    masked_180 = spatial.mask(da_180, LON_CONVENTION_SHAPES, mask_dim="id", chunk=chunk)
     assert masked_0_360.count(["latitude", "longitude"]).values.tolist() == LON_CONVENTION_COUNTS
     # The data and its coordinates are not changed
     np.testing.assert_array_equal(masked_0_360.longitude.values, da_0_360.longitude.values)
@@ -1350,6 +1351,14 @@ def test_projected_coordinates_not_wrapped():
         assert masked.count().item() == 6
         assert masked.sel(x=[1300.0, 1400.0, 1500.0]).isnull().all()
 
+    # Projected coordinates with values that could be degrees, e.g. in km, are not copied either
+    from earthkit.transforms.spatial._tools import _is_geographic
+
+    da_km = _projected_data(units="km", start=0.0, stop=100.0, step=10.0)
+    assert not _is_geographic(da_km.coords, "y", "x")
+    rect_km = Polygon.from_bounds(-15.0, 15.0, 25.0, 35.0)
+    assert _spatial._shapes_with_longitude_copies([rect_km], da_km.coords, "y", "x") == [rect_km]
+
 
 @pytest.mark.parametrize(
     "coords, lat_key, lon_key, expected",
@@ -1440,11 +1449,11 @@ ERA5_AREAS = [
 
 @pytest.fixture(scope="module")
 def era5_like_grid():
-    """A regular 0.25 degree grid with longitudes from 0 to 359.75, as in ERA5 GRIB."""
+    """A random field on a regular 0.25 degree grid with longitudes from 0 to 359.75, as in ERA5 GRIB."""
     lat = np.arange(90.0, -90.01, -0.25)
     lon = np.arange(0.0, 360.0, 0.25)
     return xr.DataArray(
-        np.ones((lat.size, lon.size), dtype="float32"),
+        np.random.default_rng(133).random((lat.size, lon.size)),
         dims=["latitude", "longitude"],
         coords={"latitude": lat, "longitude": lon},
     )
@@ -1460,13 +1469,64 @@ def test_spatial_mask_era5_like_areas(era5_like_grid, area, in_box, in_mask, in_
     assert spatial.mask(era5_like_grid, area=area_dict, chunk=False).count().item() == in_mask
     masked_all_touched = spatial.mask(era5_like_grid, area=area_dict, chunk=False, all_touched=True)
     assert masked_all_touched.count().item() == in_mask_all_touched
+    # With all_touched the mask is the inclusive box, so the weighted means agree with the box's
+    expected = spatial.reduce(spatial.select_area(era5_like_grid, area), weights="latitude")
     reduced = spatial.reduce(era5_like_grid, area=area_dict, weights="latitude", all_touched=True)
-    assert reduced.item() == pytest.approx(1.0)
+    assert reduced.item() == pytest.approx(expected.item())
 
 
-def test_area_to_geodataframe_crossing_anti_meridian():
-    gdf = _spatial._area_to_geodataframe({"north": 10, "south": -10, "west": 170, "east": -170})
-    assert gdf.geometry[0].bounds == (170, -10, 190, 10)
+@pytest.mark.parametrize(
+    "west, east, expected_west, expected_east",
+    [
+        (170, -170, 170, 190),
+        (320, 40, 320, 400),
+        (-40, -80, -40, 280),
+        # west more than a whole turn east of east
+        (540, -170, 540, 550),
+        (500, 100, 500, 820),
+    ],
+)
+def test_area_to_geodataframe_west_greater_than_east(west, east, expected_west, expected_east):
+    """The box extends eastward from west around to east."""
+    gdf = _spatial._area_to_geodataframe({"north": 10, "south": -10, "west": west, "east": east})
+    assert gdf.geometry[0].bounds == (expected_west, -10, expected_east, 10)
+
+
+# The cases of PR #147, plus boxes whose west is more than a whole turn east of their east
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+@pytest.mark.parametrize(
+    "grid_longitudes",
+    [np.arange(-180, 180, 30), np.arange(0, 360, 30)],
+    ids=["grid from -180 to 180", "grid from 0 to 360"],
+)
+@pytest.mark.parametrize(
+    "west, east, expected",
+    [
+        (140, -140, [150, 180, 210]),
+        (320, 40, [330, 0, 30]),
+        (-40, -80, [330, *range(0, 271, 30)]),
+        (530, -160, [180]),
+        (500, 100, [*range(150, 331, 30), *range(0, 91, 30)]),
+    ],
+    ids=[
+        "across the anti-meridian",
+        "across Greenwich",
+        "nearly all the way around",
+        "west a whole turn east of east",
+        "nearly all the way around, west a whole turn east of east",
+    ],
+)
+def test_area_with_west_greater_than_east_wraps_around(grid_longitudes, west, east, expected):
+    latitudes = [60, 0, -60]
+    data = xr.DataArray(
+        np.ones((len(latitudes), len(grid_longitudes))),
+        dims=["latitude", "longitude"],
+        coords={"latitude": latitudes, "longitude": grid_longitudes},
+    )
+    result = spatial.mask(data, area={"north": 30, "south": -30, "east": east, "west": west}, chunk=False)
+    inside = result.notnull().squeeze()
+    assert not inside.sel(latitude=[60, -60]).any()
+    assert sorted(inside.longitude[inside.sel(latitude=0)].values % 360) == sorted(expected)
 
 
 @pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")

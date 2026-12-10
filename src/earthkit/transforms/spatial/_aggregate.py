@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import math
 import typing as T
 from copy import deepcopy
 
@@ -388,9 +389,10 @@ def _area_to_geodataframe(area: dict) -> gpd.GeoDataFrame:
 
     west, east = area["west"], area["east"]
     if west > east:
-        # The area crosses the anti-meridian, e.g. from 170 to -170: describe it continuously, from 170
-        # to 190, and the masks cover it in whichever longitude convention the data uses
-        east += 360
+        # The area extends eastward from west around to east, e.g. across the anti-meridian from 170 to
+        # -170. Describe it continuously, from 170 to 190, by moving east by as many whole turns as it
+        # takes; the masks then cover it in whichever longitude convention the data uses
+        east += 360 * math.ceil((west - east) / 360)
     polygon = box(west, area["south"], east, area["north"])
     return gpd.GeoDataFrame(geometry=[polygon])
 
