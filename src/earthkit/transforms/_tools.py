@@ -783,6 +783,14 @@ def _pandas_frequency_and_bins(
     return freq, bins
 
 
+def _time_group(dataarray: xr.Dataset | xr.DataArray, time_dim: str, frequency: str) -> str | xr.DataArray:
+    """Return what to group ``dataarray`` by for a time frequency."""
+    if frequency in {"week", "weekofyear"}:
+        # xarray 2026.12 removed these datetime components in favour of the ISO calendar
+        return dataarray[time_dim].dt.isocalendar().week.astype(int).rename(frequency)
+    return f"{time_dim}.{frequency}"
+
+
 def groupby_time(
     dataarray: xr.Dataset | xr.DataArray,
     frequency: str | None = None,
@@ -829,7 +837,7 @@ def groupby_time(
         grouped_data = groupby_bins(dataarray, _frequency, bin_widths, time_dim=time_dim)
     else:
         try:
-            grouped_data = dataarray.groupby(f"{time_dim}.{_frequency}")
+            grouped_data = dataarray.groupby(_time_group(dataarray, time_dim, _frequency))
         except AttributeError:
             raise ValueError(
                 f"Invalid frequency '{frequency}' - see xarray documentation for a full list of valid frequencies."
@@ -874,7 +882,7 @@ def groupby_bins(
         max_value = _BIN_MAXES[frequency]
         bin_widths = list(range(0, max_value + 1, bin_widths))
     try:
-        grouped_data = dataarray.groupby_bins(f"{time_dim}.{frequency}", bin_widths)
+        grouped_data = dataarray.groupby_bins(_time_group(dataarray, time_dim, frequency), bin_widths)
     except AttributeError:
         raise ValueError(
             f"Invalid frequency '{frequency}' - see xarray documentation for a full list of valid frequencies."
