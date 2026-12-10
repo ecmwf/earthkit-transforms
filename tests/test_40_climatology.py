@@ -13,7 +13,7 @@ from dask.sizeof import sizeof
 
 from earthkit import data as ek_data
 from earthkit.transforms import climatology
-from earthkit.transforms._tools import earthkit_remote_test_data_file
+from earthkit.transforms._tools import calendar_day, earthkit_remote_test_data_file, groupby_time
 
 # Use caching for speedy repeats
 ek_data.settings.set("cache-policy", "user")
@@ -813,3 +813,87 @@ def test_quantile_categories_local_ungrouped_climatology_raises():
     da = _make_monthly_clim_da()
     with pytest.raises(ValueError, match="year"):
         climatology.quantile_categories(da, climatology.quantiles(da, [0.5]))
+
+
+# --- climatologies by calendar date (local) ---------------------------------
+
+
+def _make_calendar_date_da(start="2017", end="2024"):
+    """Daily data worth 100 * month + day on every date; 2020 and 2024 are leap years."""
+    time = pd.date_range(f"{start}-01-01", f"{end}-12-31", freq="D")
+    return xr.DataArray(100.0 * time.month + time.day, dims="time", coords={"time": time}, name="var")
+
+
+def test_calendarday_climatology_groups_days_by_calendar_date():
+    da = _make_calendar_date_da()
+    result = climatology.daily_mean(da, frequency="calendarday")
+    assert result.sizes["calendarday"] == 366
+    # 29 February, 1 March and 31 December
+    np.testing.assert_allclose(result.sel(calendarday=[60, 61, 366]).values, [229, 301, 1231])
+    # The day of the year mixes 1 March, in the two leap years, with 2 March
+    np.testing.assert_allclose(climatology.daily_mean(da).sel(dayofyear=61).values, 301.75)
+
+
+@pytest.mark.parametrize("bin_widths", [None, 1])
+def test_calendarday_grouping_skips_missing_timestamps(bin_widths):
+    time = pd.to_datetime(["2019-03-01", None, "2020-03-01"])
+    da = xr.DataArray([1.0, 100.0, 3.0], dims="time", coords={"time": time})
+    np.testing.assert_allclose(calendar_day(da.time), [61, np.nan, 61], equal_nan=True)
+    result = groupby_time(da, frequency="calendarday", bin_widths=bin_widths).mean()
+    if bin_widths:
+        assert result.calendarday_bins.values[60] == pd.Interval(60, 61)
+        result = result.dropna("calendarday_bins")
+    else:
+        np.testing.assert_array_equal(result.calendarday, [61])
+    np.testing.assert_allclose(result.values, [2])
+
+
+def test_calendarday_climatology_skips_missing_timestamps():
+    time = pd.to_datetime(["2019-03-01", None, "2020-03-01"])
+    da = xr.DataArray([1.0, 100.0, 3.0], dims="time", coords={"time": time})
+    result = climatology.daily_mean(da, frequency="calendarday")
+    np.testing.assert_allclose(result.sel(calendarday=61), 2)
+    missing = xr.DataArray(pd.to_datetime([None]), dims="time")
+    assert np.isnan(calendar_day(missing).values).all()
+
+
+def test_calendarday_rejects_360_day_calendar():
+    cftime = pytest.importorskip("cftime")
+    time = [cftime.Datetime360Day(2000, 2, 30), cftime.Datetime360Day(2000, 3, 1)]
+    da = xr.DataArray([1.0, 2.0], dims="time", coords={"time": time}, name="var")
+    with pytest.raises(ValueError, match="360_day"):
+        climatology.daily_mean(da, frequency="calendarday")
+    with pytest.raises(ValueError, match="360_day"):
+        groupby_time(da, frequency="calendarday", bin_widths=1)
+    reference = xr.DataArray([1.0], dims="calendarday", coords={"calendarday": [61]}, name="var")
+    with pytest.raises(ValueError, match="360_day"):
+        climatology.anomaly(da, reference)
+
+
+@pytest.mark.parametrize("calendar", ["noleap", "all_leap"])
+def test_calendarday_supports_other_cf_calendars(calendar):
+    cftime = pytest.importorskip("cftime")
+    date_type = cftime.DatetimeNoLeap if calendar == "noleap" else cftime.DatetimeAllLeap
+    time = [date_type(2000, 2, 28), date_type(2000, 3, 1), date_type(2000, 3, 2)]
+    da = xr.DataArray(range(3), dims="time", coords={"time": time})
+    np.testing.assert_array_equal(calendar_day(da.time), [59, 61, 62])
+
+
+@pytest.mark.parametrize("end", ["2024", "2019"], ids=["with leap years", "without leap years"])
+def test_calendarday_climatology_interpolates_the_leap_day(end):
+    da = _make_calendar_date_da(end=end)
+    result = climatology.daily_mean(da, frequency="calendarday", leap_day="interpolate")
+    assert result.sizes["calendarday"] == 366
+    np.testing.assert_allclose(result.sel(calendarday=[59, 60, 61]).values, [228, (228 + 301) / 2, 301])
+
+
+def test_anomaly_from_a_calendarday_climatology_compares_the_same_dates():
+    da = _make_calendar_date_da()
+    result = climatology.anomaly(da, climatology.daily_mean(da, frequency="calendarday"))
+    assert result.sizes["time"] == da.sizes["time"]
+    np.testing.assert_allclose(result.values, 0)
+
+
+def test_leap_day_is_only_accepted_for_a_calendarday_climatology():
+    with pytest.raises(ValueError, match="calendarday"):
+        climatology.daily_mean(_make_calendar_date_da(), leap_day="interpolate")
