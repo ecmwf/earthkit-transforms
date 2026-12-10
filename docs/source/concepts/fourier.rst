@@ -57,10 +57,11 @@ Reading the results
 
 A few behaviours are shared by every transform and are worth knowing before reading the results.
 
-Applying a transform moves the transformed dimension to the **end** of the result, so a
-``(time, location)`` input comes back as ``(location, frequency)``. When the input is a
-``Dataset``, any variable that does not have the transformed dimension — a land-sea mask or an
-orography field, say — is **passed through untransformed** rather than causing an error.
+A transform replaces the transformed dimension in place, so the **dimension order of the input is
+maintained**: a ``(time, location)`` input comes back as ``(frequency, location)`` and an inverse
+transform restores ``(time, location)``. When the input is a ``Dataset``, any variable that does
+not have the transformed dimension — a land-sea mask or an orography field, say — is
+**passed through untransformed** rather than causing an error.
 
 The frequency coordinate is built from the sample spacing of the transformed dimension. That
 spacing is in **seconds — and the frequencies therefore in Hz — only when it is inferred from a
