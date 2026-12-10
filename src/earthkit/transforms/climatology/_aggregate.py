@@ -324,6 +324,13 @@ def daily_mean(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological mean. Must
         contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -351,6 +358,13 @@ def daily_median(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological median. Must
         contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -378,6 +392,13 @@ def daily_min(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological min. Must
         contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -405,6 +426,13 @@ def daily_max(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological max. Must
         contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -432,6 +460,13 @@ def daily_std(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological standard deviation.
         Must contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
