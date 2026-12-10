@@ -43,6 +43,18 @@ from ._aggregate import (
     sum,
 )
 from ._convolve import convolve
+from ._fourier import (
+    fft,
+    fftfreq,
+    fftshift,
+    hfft,
+    ifft,
+    ifftshift,
+    ihfft,
+    irfft,
+    rfft,
+    rfftfreq,
+)
 from ._rates import accumulation_to_rate, deaccumulate
 
 __all__ = [
@@ -72,4 +84,14 @@ __all__ = [
     "accumulation_to_rate",
     "deaccumulate",
     "convolve",
+    "fft",
+    "ifft",
+    "rfft",
+    "irfft",
+    "hfft",
+    "ihfft",
+    "fftfreq",
+    "rfftfreq",
+    "fftshift",
+    "ifftshift",
 ]

@@ -691,7 +691,9 @@ def _is_evenly_spaced(coord) -> bool:
     return bool(np.allclose(diffs, diffs[0]))
 
 
-def get_spatial_info(dataarray, lat_key=None, lon_key=None):
+def get_spatial_info(
+    dataarray: xr.Dataset | xr.DataArray, lat_key: T.Optional[str] = None, lon_key: T.Optional[str] = None
+):
     """Return a dictionary of spatial metadata for a DataArray.
 
     Detects latitude and longitude coordinate names, their associated
@@ -729,8 +731,15 @@ def get_spatial_info(dataarray, lat_key=None, lon_key=None):
 
     # Get the geospatial dimensions of the data. In the case of regular data this
     #  will be 'lat' and 'lon'. For irregular data it could be any dimensions
-    lat_dims = dataarray.coords[lat_key].dims
-    lon_dims = dataarray.coords[lon_key].dims
+    try:
+        lat_dims = dataarray.coords[lat_key].dims
+        lon_dims = dataarray.coords[lon_key].dims
+    except KeyError as e:
+        raise KeyError(
+            f"Unable to find latitude or longitude coordinates in the dataarray. "
+            f"lat_key: {lat_key}; lon_key: {lon_key}. "
+            f"Available coordinates: {list(dataarray.coords.keys())}"
+        ) from e
     spatial_dims = [dim for dim in lat_dims] + [dim for dim in lon_dims if dim not in lat_dims]
 
     # Assert that latitude and longitude have the same dimensions
@@ -766,6 +775,14 @@ def _pandas_frequency_and_bins(
     bins = int(prefix) if prefix else None
     freq = _PANDAS_FREQUENCIES.get(freq.lstrip(" "), frequency)
     return freq, bins
+
+
+def _time_group(dataarray: xr.Dataset | xr.DataArray, time_dim: str, frequency: str) -> str | xr.DataArray:
+    """Return what to group ``dataarray`` by for a time frequency."""
+    if frequency in {"week", "weekofyear"}:
+        # xarray 2026.12 removed these datetime components in favour of the ISO calendar
+        return dataarray[time_dim].dt.isocalendar().week.astype(int).rename(frequency)
+    return f"{time_dim}.{frequency}"
 
 
 def groupby_time(
@@ -814,7 +831,7 @@ def groupby_time(
         grouped_data = groupby_bins(dataarray, _frequency, bin_widths, time_dim=time_dim)
     else:
         try:
-            grouped_data = dataarray.groupby(f"{time_dim}.{_frequency}")
+            grouped_data = dataarray.groupby(_time_group(dataarray, time_dim, _frequency))
         except AttributeError:
             raise ValueError(
                 f"Invalid frequency '{frequency}' - see xarray documentation for a full list of valid frequencies."
@@ -859,7 +876,7 @@ def groupby_bins(
         max_value = _BIN_MAXES[frequency]
         bin_widths = list(range(0, max_value + 1, bin_widths))
     try:
-        grouped_data = dataarray.groupby_bins(f"{time_dim}.{frequency}", bin_widths)
+        grouped_data = dataarray.groupby_bins(_time_group(dataarray, time_dim, frequency), bin_widths)
     except AttributeError:
         raise ValueError(
             f"Invalid frequency '{frequency}' - see xarray documentation for a full list of valid frequencies."

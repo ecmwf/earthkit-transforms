@@ -24,6 +24,7 @@ from earthkit.transforms import (
     aggregate,  # Deprecated, to remove in version 2.X
     climatology,
     ensemble,
+    fourier,
     spatial,
     temporal,
 )
@@ -47,4 +48,5 @@ __all__ = [
     "rolling_reduce",
     "resample",
     "convolve",
+    "fourier",
 ]
