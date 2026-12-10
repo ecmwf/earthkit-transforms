@@ -574,6 +574,122 @@ def test_fft_irregular_spacing_warning_reports_the_spread(caplog):
     assert "varies between 1 and 2" in message
 
 
+# --- lowpass -------------------------------------------------------------------------------
+
+
+def _cycles_per_year(cycles, amplitude):
+    return amplitude * np.cos(2 * np.pi * cycles * np.arange(365) / 365 + 0.3)
+
+
+def _daily_climatology():
+    """A daily climatology of 365 values and the part of it that varies at most 12 times a year."""
+    slow = 280 + _cycles_per_year(1, 10) + _cycles_per_year(12, 2)
+    values = slow + _cycles_per_year(13, 3) + _cycles_per_year(40, 1)
+    climatology = xr.DataArray(
+        values, dims="dayofyear", coords={"dayofyear": np.arange(1, 366)}, name="t2m", attrs={"units": "K"}
+    )
+    return climatology, slow
+
+
+def test_lowpass_keeps_cycles_up_to_the_cutoff_and_removes_faster_ones():
+    climatology, slow = _daily_climatology()
+    result = _fourier.lowpass(climatology, "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    np.testing.assert_allclose(result.values, slow, atol=1e-9)
+    assert result.name == "t2m"
+    assert result.attrs == {"units": "K"}
+    xr.testing.assert_equal(result["dayofyear"], climatology["dayofyear"])
+
+
+def test_lowpass_cutoff_defaults_to_the_units_of_the_coordinate():
+    climatology, slow = _daily_climatology()
+    # The coordinate counts days, so the cut-off is in cycles per day
+    result = _fourier.lowpass(climatology, "dayofyear", cutoff=12 / 365)
+    np.testing.assert_allclose(result.values, slow, atol=1e-9)
+
+
+def test_lowpass_keeps_dimension_order_and_passes_static_variables_through():
+    climatology, slow = _daily_climatology()
+    scale = xr.DataArray([1.0, 2.0], dims="lat", coords={"lat": [10.0, 20.0]})
+    ds = xr.Dataset({"t2m": (climatology * scale).transpose("dayofyear", "lat"), "mask": ("lat", [1, 0])})
+    result = _fourier.lowpass(ds, "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    assert result["t2m"].dims == ("dayofyear", "lat")
+    np.testing.assert_allclose(result["t2m"].sel(lat=20.0).values, 2 * slow, atol=1e-9)
+    xr.testing.assert_identical(result["mask"], ds["mask"])
+
+
+@pytest.mark.parametrize("with_data", [True, False])
+def test_lowpass_preserves_independent_dataset_coordinates(with_data):
+    climatology, slow = _daily_climatology()
+    ds = xr.Dataset(
+        {"t2m": climatology} if with_data else {},
+        coords={
+            "dayofyear": climatology["dayofyear"],
+            "station": xr.DataArray(["a", "b"], dims="station", attrs={"long_name": "station name"}),
+            "elevation": ("station", [100, 200]),
+        },
+        attrs={"source": "test"},
+    )
+    result = _fourier.lowpass(ds, "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    xr.testing.assert_identical(result.coords.to_dataset(), ds.coords.to_dataset())
+    assert result.sizes == ds.sizes
+    assert result.attrs == ds.attrs
+    if with_data:
+        np.testing.assert_allclose(result["t2m"].values, slow, atol=1e-9)
+
+
+def test_temporal_lowpass_filters_along_time_with_a_cutoff_in_hz():
+    days = np.arange(730)
+    annual = np.cos(2 * np.pi * days / 365)
+    time = pd.date_range("2021-01-01", periods=730, freq="D")
+    da = xr.DataArray(annual + 0.5 * np.cos(2 * np.pi * days / 5), dims="time", coords={"time": time})
+    # Keep the variations slower than one cycle in 30 days
+    result = ekt.temporal.lowpass(da, cutoff=1 / (30 * 86400))
+    np.testing.assert_allclose(result.values, annual, atol=1e-9)
+    xr.testing.assert_equal(result["time"], da["time"])
+
+
+def test_lowpass_keeps_coordinates_along_the_dimension_and_precision():
+    climatology, slow = _daily_climatology()
+    climatology = climatology.astype("float32").assign_coords(month=("dayofyear", (np.arange(365) // 31) + 1))
+    result = _fourier.lowpass(climatology, "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    assert result.dtype == np.float32
+    xr.testing.assert_identical(result.coords.to_dataset(), climatology.coords.to_dataset())
+    np.testing.assert_allclose(result.values, slow, atol=1e-3)
+
+
+def test_lowpass_dask_stays_lazy_and_matches_numpy():
+    pytest.importorskip("dask")
+    climatology, _ = _daily_climatology()
+    data = (climatology * xr.DataArray([1.0, 2.0, 3.0], dims="lat")).chunk({"lat": 1})
+    result = _fourier.lowpass(data, "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    assert result.chunks is not None
+    expected = _fourier.lowpass(data.compute(), "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    xr.testing.assert_allclose(result.compute(), expected)
+
+
+def test_lowpass_is_a_periodic_convolution():
+    # An ideal low-pass filter is a periodic convolution with the inverse transform of its response
+    climatology, _ = _daily_climatology()
+    n = climatology.sizes["dayofyear"]
+    response = np.fft.rfftfreq(n, d=1 / n) <= 12
+    window = np.roll(np.fft.irfft(response, n=n), (n - 1) // 2)
+    convolved = _fourier.convolve(climatology, window, "dayofyear", how_method="fft", how_boundary="periodic")
+    result = _fourier.lowpass(climatology, "dayofyear", cutoff=12, sample_spacing=1 / n)
+    xr.testing.assert_allclose(result, convolved)
+
+
+def test_lowpass_raises_for_missing_dimension():
+    climatology, _ = _daily_climatology()
+    with pytest.raises(ValueError, match="not found"):
+        _fourier.lowpass(climatology, "time", cutoff=12)
+
+
+def test_temporal_lowpass_does_not_accept_time_shift():
+    climatology, _ = _daily_climatology()
+    with pytest.raises(TypeError):
+        ekt.temporal.lowpass(climatology, cutoff=12, time_dim="dayofyear", time_shift="1h")
+
+
 # ------------------------------------------------------------------------------------------
 # The dimension order of the input is maintained by every transform
 # ------------------------------------------------------------------------------------------

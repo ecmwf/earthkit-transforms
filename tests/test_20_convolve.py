@@ -210,3 +210,19 @@ def test_convolve_auto_raises_when_no_method_fits(window):
 def test_convolve_raises_for_missing_dim(data_1d, window):
     with pytest.raises(ValueError, match="not found"):
         convolve(data_1d, window, "x")
+
+
+@pytest.mark.parametrize("how_method, how_boundary", VALID_COMBINATIONS)
+def test_convolve_dataset_passes_variables_without_dim_through(how_method, how_boundary, data_1d, window):
+    dataset = xr.Dataset({"temperature": data_1d, "mask": ("x", [1, 0])}, attrs={"source": "test"})
+    result = convolve(dataset, window, "t", how_method=how_method, how_boundary=how_boundary, how_label="smoothed")
+    assert set(result.data_vars) == {"temperature_smoothed", "mask"}
+    xr.testing.assert_identical(result["mask"], dataset["mask"])
+    expected = convolve(data_1d, window, "t", how_method=how_method, how_boundary=how_boundary)
+    xr.testing.assert_allclose(result["temperature_smoothed"], expected.rename("temperature_smoothed"))
+    assert result.attrs == dataset.attrs
+
+
+def test_convolve_dataset_raises_for_missing_dim(data_1d, window):
+    with pytest.raises(ValueError, match="not found"):
+        convolve(xr.Dataset({"temperature": data_1d}), window, "x")

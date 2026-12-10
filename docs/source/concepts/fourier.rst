@@ -111,10 +111,59 @@ the mean (or a linear trend) before transforming, and applying a window function
 window to taper the ends of the record, both reduce this leakage at the cost of some frequency
 resolution.
 
+.. _fourier-filtering:
+
+Filtering
+^^^^^^^^^
+
+Two functions filter a data object along one dimension. Both multiply its `rfft` spectrum by a
+response and transform it back with `irfft`:
+
+- `lowpass` is an ideal low-pass filter. It keeps the variations up to a cut-off frequency
+  unchanged and removes the faster ones completely, and it treats the data as periodic along the
+  dimension.
+- `convolve` smooths with a window that you choose, such as a running mean or a Hann window, and
+  the data can be zero-padded or periodic beyond its ends. The window sets which frequencies are
+  damped, and by how much.
+
+The two trade sharpness in frequency against spread in time. The sharp cut-off of `lowpass` is
+the same as a periodic convolution with a window as long as the data, whose ripples spread a
+sudden change or an isolated spike along the whole dimension. A short window only mixes nearby
+points, but damps the frequencies gradually instead of cutting them off.
+
+Both return the dimensions, coordinates and attributes of the input, and pass through the
+variables of a ``Dataset`` that do not have the dimension. `temporal.lowpass` and
+`temporal.convolve` do the same along the time dimension, which they detect automatically.
+
+.. _fourier-lowpass:
+
+Low-pass filtering
+~~~~~~~~~~~~~~~~~~
+
+`lowpass` sets every term of the spectrum above the cut-off to zero. The cut-off is in the units
+of the frequency coordinate that `rfft` builds, so ``sample_spacing`` sets its units as it does
+there. Its periodic treatment suits a daily climatology, whose last day is followed by its first.
+For example, to keep the variations of up to 12 cycles per year, which is what
+``cdo lowpass,12`` does, give the spacing in years::
+
+   climatology = ekt.climatology.daily_mean(data, frequency="calendarday", leap_day="interpolate")
+   n_days = climatology.sizes["calendarday"]
+   smooth = ekt.fourier.lowpass(climatology, dim="calendarday", cutoff=12, sample_spacing=1 / n_days)
+
+A spacing of ``1 / n_days`` works whether the climatology has 365 or 366 days. Two features of
+daily climatologies (see :doc:`climatology`) need care before filtering:
+
+- The last day of a ``dayofyear`` climatology, and 29 February of a ``calendarday`` one, are
+  averaged from about a quarter as many years as the other days, so they are noisier, and an ideal
+  filter spreads that noise over the whole year. With ``frequency="calendarday"``,
+  ``leap_day="interpolate"`` replaces 29 February with the mean of 28 February and 1 March.
+- A ``calendarday`` climatology of years without a leap year has no day 60, so its days are not
+  evenly spaced. ``leap_day="interpolate"`` fills that day in too.
+
 .. _fourier-convolution:
 
 Convolution
-^^^^^^^^^^^
+~~~~~~~~~~~
 
 :func:`earthkit.transforms.convolve` convolves a data object with a 1-D window (or kernel) along
 one dimension, for example to smooth a time series with a running mean or a Hann window. The
@@ -173,7 +222,7 @@ Where the window overhangs the ends of the data, ``how_boundary`` sets the value
        raise an error with ``how_boundary="periodic"``; rechunk the data, or cast it to float.
 
 The FFT method ignores the coordinate values along the dimension, so it doesn't need them to be
-regularly spaced. Neither method checks the spacing either: a convolution only has a consistent
+regularly spaced, but it doesn't check the spacing either: a convolution only has a consistent
 meaning when the data are sampled at regular intervals, so resample irregular data first.
 
 API reference
@@ -181,6 +230,16 @@ API reference
 
 The full signatures are documented in the API reference,
 :doc:`../autodocs/earthkit.transforms.fourier`.
+
+.. dropdown:: Show API documentation for ``lowpass``
+
+   .. autofunction:: earthkit.transforms.fourier.lowpass
+      :no-index:
+
+.. dropdown:: Show API documentation for ``temporal.lowpass``
+
+   .. autofunction:: earthkit.transforms.temporal.lowpass
+      :no-index:
 
 .. dropdown:: Show API documentation for ``convolve``
 

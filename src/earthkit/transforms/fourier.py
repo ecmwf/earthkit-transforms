@@ -22,9 +22,9 @@ the Python array API standard
 - n-dimensional transforms: :func:`fftn`, :func:`ifftn`, :func:`rfftn`, :func:`irfftn`
 - sample-frequency helpers: :func:`fftfreq`, :func:`rfftfreq`
 - spectrum shifts: :func:`fftshift`, :func:`ifftshift`
-
-It also provides :func:`convolve`, a 1-D convolution along a dimension, evaluated directly or
-with :func:`rfft` and :func:`irfft`. It is also available as ``earthkit.transforms.convolve``.
+- filters built on those transforms: :func:`lowpass`, an ideal low-pass filter, and
+  :func:`convolve`, a 1-D convolution with a window, also available as
+  ``earthkit.transforms.convolve``
 
 The transforms are computed using the ``fft`` extension of the array namespace of the input
 data, so they run on the native backend of the data (e.g. NumPy or a GPU-backed array
@@ -1092,21 +1092,134 @@ def ifftshift(
 
 
 # ------------------------------------------------------------------------------------------
-# Convolution
+# Filtering
 # ------------------------------------------------------------------------------------------
 DataT = T.TypeVar("DataT", xr.DataArray, xr.Dataset)
 BoundaryT = T.Literal["zeropad", "periodic"]
 MethodT = T.Literal["auto", "direct", "fft"]
 
-#: The combinations of method and boundary that are implemented.
+#: The combinations of method and boundary that :func:`convolve` implements.
 _METHODS: tuple[tuple[str, str], ...] = (
     ("direct", "zeropad"),
     ("fft", "zeropad"),
     ("fft", "periodic"),
 )
 
+#: Relative tolerance with which :func:`lowpass` keeps a term whose frequency is the cut-off but
+#: for a rounding error.
+_CUTOFF_TOLERANCE = 1e-9
 
-def convolve(dataarray: DataT, *_args, **kwargs) -> DataT:
+
+def _filter_spectrum(
+    dataarray: xr.Dataset | xr.DataArray,
+    dim: str,
+    n: int,
+    response: T.Callable[[np.ndarray], T.Any],
+    sample_spacing: float | None = None,
+    xp: T.Any = None,
+) -> xr.Dataset | xr.DataArray:
+    """Multiply the real FFT of length ``n`` along ``dim`` by a response and transform back.
+
+    ``response`` is called with the frequencies of the ``n // 2 + 1`` terms and returns the 1-D
+    array they are multiplied by. A transform of length ``n`` treats the data as periodic with
+    period ``n``, and so does the filter. Variables of a Dataset without ``dim`` pass through.
+    The result has length ``n`` along ``dim`` and no coordinates along it; see
+    :func:`_with_values_of` to restore those of the input.
+    """
+    freq_dim = f"__filter_frequency_{dim}"
+    spectrum = rfft(dataarray, dim, n=n, freq_dim=freq_dim, sample_spacing=sample_spacing, xp=xp)
+    weights = response(np.asarray(spectrum[freq_dim].values))
+
+    def _multiply(array):
+        # The weights are converted to the backend of each array, e.g. a GPU array library
+        return array * _resolve_xp(xp, array).asarray(weights)
+
+    spectrum = xr.apply_ufunc(
+        _multiply,
+        spectrum,
+        input_core_dims=[[freq_dim]],
+        output_core_dims=[[freq_dim]],
+        dask="allowed",
+        on_missing_core_dim="copy",
+    )
+    return irfft(spectrum, freq_dim, n=n, output_dim=dim, xp=xp)
+
+
+def _with_values_of(source: DataT, result: xr.Dataset | xr.DataArray) -> DataT:
+    """Return ``source`` with the values of ``result``, keeping its coordinates and attributes.
+
+    The transforms drop the coordinates along the transformed dimension and may reorder the
+    dimensions, so everything but the values is taken from ``source``.
+    """
+    if isinstance(source, xr.Dataset):
+        return source.copy(data={name: result[name].transpose(*source[name].dims).data for name in source.data_vars})
+    return source.copy(data=result.transpose(*source.dims).data)
+
+
+def lowpass(
+    dataarray: DataT,
+    dim: str,
+    cutoff: float,
+    sample_spacing: float | None = None,
+    xp: T.Any = None,
+) -> DataT:
+    """Remove the variations faster than a cut-off frequency along a dimension.
+
+    This is an ideal low-pass filter: the data is transformed with a real FFT along ``dim``,
+    every term with a frequency above ``cutoff`` is set to zero and the rest is transformed
+    back. The data is treated as periodic along ``dim``, which suits a daily climatology,
+    whose last day is followed by its first. It must be regularly spaced; a missing value
+    makes the whole series along ``dim`` missing.
+
+    Parameters
+    ----------
+    dataarray : xarray.Dataset or xarray.DataArray
+        Real-valued data object to filter.
+    dim : str
+        Name of the dimension along which to filter.
+    cutoff : float
+        Highest frequency to keep, in the units of the frequency coordinate that :func:`rfft`
+        builds: Hz for a datetime coordinate, otherwise the reciprocal of the units of the
+        coordinate or of ``sample_spacing``.
+    sample_spacing : float, optional
+        Spacing between samples along ``dim``. If not provided it is inferred from the
+        coordinate values of ``dim``, as in :func:`rfft`. For example, a daily climatology of
+        ``n`` values (365 or 366) has a spacing of ``1 / n`` years, with which ``cutoff=12`` keeps
+        the variations of up to 12 cycles per year.
+    xp : module, optional
+        The array namespace to use. If None, it is inferred from each array as it is transformed.
+
+    Returns
+    -------
+    xarray.Dataset or xarray.DataArray
+        The filtered data, with the dimensions, coordinates and attributes of the input.
+
+    Notes
+    -----
+    Variables of a Dataset that do not have ``dim`` are passed through unfiltered.
+
+    """
+    _ensure_dims(dataarray, dim)
+    filtered = _filter_spectrum(
+        dataarray,
+        dim,
+        int(dataarray.sizes[dim]),
+        lambda frequencies: frequencies <= cutoff * (1 + _CUTOFF_TOLERANCE),
+        sample_spacing=sample_spacing,
+        xp=xp,
+    )
+    return _with_values_of(dataarray, filtered)
+
+
+def convolve(
+    dataarray: DataT,
+    window: ArrayLike,
+    dim: str,
+    *,
+    how_boundary: BoundaryT = "zeropad",
+    how_method: MethodT = "auto",
+    how_label: str | None = None,
+) -> DataT:
     r"""Convolve an xarray.dataarray or xarray.dataset with a 1-D window along a dimension.
 
     Parameters
@@ -1145,6 +1258,9 @@ def convolve(dataarray: DataT, *_args, **kwargs) -> DataT:
 
     Notes
     -----
+    Variables of a Dataset that do not have ``dim`` are passed through unchanged.
+
+
     For a signal :math:`f` of length :math:`n` and a window :math:`g` of length
     :math:`k`, the output along ``dim`` is the centered discrete convolution
 
@@ -1156,7 +1272,16 @@ def convolve(dataarray: DataT, *_args, **kwargs) -> DataT:
     for :math:`i = 0, \dots, n - 1`. Note that signal and window indices run in
     opposite directions to obtain true convolution instead of cross-correlation.
     """
-    return _tools.map_dataarrays(_convolve_dataarray, dataarray, *_args, **kwargs)
+    _ensure_dims(dataarray, dim)
+    return _tools.map_dataarrays(
+        _convolve_dataarray,
+        dataarray,
+        window,
+        dim,
+        how_boundary=how_boundary,
+        how_method=how_method,
+        how_label=how_label,
+    )
 
 
 def _window_centre(size: int) -> int:
@@ -1175,7 +1300,8 @@ def _convolve_dataarray(
 ) -> xr.DataArray:
     """Convolve a data array with a 1-D window along a single dimension, see :func:`convolve`."""
     if dim not in dataarray.dims:
-        raise ValueError(f"dim={dim!r} not found in dataarray dimensions {dataarray.dims}")
+        # A variable of a Dataset without dim, passed through as by the transforms
+        return dataarray
 
     kernel = array_namespace(dataarray.data).asarray(window)
     if kernel.ndim != 1:
@@ -1223,7 +1349,7 @@ def _convolve_direct_zeropad(dataarray: xr.DataArray, kernel: T.Any, dim: str) -
 def _convolve_fft(dataarray: xr.DataArray, kernel: T.Any, dim: str, how_boundary: BoundaryT) -> xr.DataArray:
     """FFT-based convolution, with a zero-padded or periodic boundary.
 
-    A transform of length ``n`` convolves periodically with period ``n``. Zero-padding uses a
+    The spectrum of the data is multiplied by the spectrum of the window. Zero-padding uses a
     transform long enough that the two ends of the signal do not wrap round onto each other.
     """
     if dataarray.dtype.kind != "f" or kernel.dtype.kind != "f":
@@ -1235,23 +1361,17 @@ def _convolve_fft(dataarray: xr.DataArray, kernel: T.Any, dim: str, how_boundary
     else:
         n = nsig + nker - 1
 
-    # The frequency coordinate is not used, so a unit spacing avoids inferring it from the
-    # coordinate along dim, which may be irregular, repeated or missing.
-    freq_dim = f"__convolve_frequency_{dim}"
-
-    def _transform(signal: xr.DataArray) -> xr.Dataset | xr.DataArray:
-        return rfft(signal, dim, n=n, freq_dim=freq_dim, sample_spacing=1.0)
-
-    spectrum = _transform(dataarray) * _transform(xr.DataArray(kernel, dims=[dim]))
-    convolved = irfft(spectrum, freq_dim, n=n, output_dim=dim)
+    xp = array_namespace(kernel)
+    # The frequencies are not used, so a unit spacing avoids inferring them from the coordinate
+    # along dim, which may be irregular, repeated or missing.
+    convolved = _filter_spectrum(dataarray, dim, n, lambda _: xp.fft.rfft(kernel, n=n), sample_spacing=1.0)
 
     start = _window_centre(nker)
     if how_boundary == "periodic":
         convolved = convolved.roll({dim: -start})
     else:
         convolved = convolved.isel({dim: slice(start, start + nsig)})
-    # The transforms drop the coordinates along dim, so keep everything but the values of the input
-    return dataarray.copy(data=convolved.transpose(*dataarray.dims).data)
+    return _with_values_of(dataarray, convolved)
 
 
 def _wrap_window(kernel: T.Any, n: int) -> T.Any:
