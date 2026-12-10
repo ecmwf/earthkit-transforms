@@ -47,6 +47,41 @@ Providing both ``area`` and ``geodataframe`` raises a ``ValueError``.
    supported.
 
 
+Selecting an area and rolling longitudes
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Data on a latitude-longitude grid can use longitudes from 0 to 360, as in GRIB from MARS and the
+CDS, or from -180 to 180. A box that crosses the point where the longitudes wrap round, such as
+10°W to 10°E on data from 0 to 360, cannot be selected with a single ``sel``.
+
+:func:`select_area` selects the data inside a bounding box whatever the longitude convention of the
+data and of the box. ``area`` is the same dictionary as above, or a list in the MARS and CDS order
+``[north, west, south, east]``:
+
+.. code-block:: python
+
+    # Data with longitudes from 0 to 359.75
+    ekt.spatial.select_area(ds, area=[60, -10, 30, 10])
+
+The longitude values are not changed: the result above has longitudes 350 to 359.75 followed by
+0 to 10. Points on the edges of the box are included, and boxes that cross the anti-meridian, where
+``west`` is greater than ``east``, are supported. A ``ValueError`` is raised if no point of the data
+is inside the box.
+
+:func:`roll_longitudes` does the reordering on its own, without selecting: it rotates the data along
+longitude so that it starts at a given longitude, again without changing the longitude values:
+
+.. code-block:: python
+
+    # Data with longitudes 0, 1, ..., 359 becomes 180, 181, ..., 359, 0, 1, ..., 179
+    ekt.spatial.roll_longitudes(ds, west=-180)
+
+:func:`roll_longitudes` needs a one-dimensional longitude coordinate, and :func:`select_area` needs
+one-dimensional latitude and longitude coordinates on separate dimensions. Both raise
+``NotImplementedError`` otherwise, e.g. for curvilinear and unstructured grids. Both accept ``lon_key``, and
+:func:`select_area` also accepts ``lat_key``, as described below.
+
+
 Specifying the spatial variables
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 

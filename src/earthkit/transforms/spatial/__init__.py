@@ -17,5 +17,6 @@ Typically this is done with an xarray representation of data and a geopandas rep
 """
 
 from ._aggregate import mask, reduce
+from ._tools import roll_longitudes, select_area
 
-__all__ = ["mask", "reduce"]
+__all__ = ["mask", "reduce", "roll_longitudes", "select_area"]
