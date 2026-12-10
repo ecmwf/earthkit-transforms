@@ -11,12 +11,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import functools
-import logging
+import inspect
 import typing as T
 from copy import deepcopy
 
-import geopandas as gpd
 import pandas as pd
 import xarray as xr
 from earthkit.utils.decorators import format_handler
@@ -30,7 +31,8 @@ from earthkit.transforms._tools import (
     standard_weights,
 )
 
-logger = logging.getLogger(__name__)
+if T.TYPE_CHECKING:
+    import geopandas as gpd
 
 
 def _transform_from_latlon(lat, lon):
@@ -179,6 +181,8 @@ def _array_mask_iterator(mask_arrays):
 
 def _shape_mask_iterator(shapes, target, regular=True, **kwargs):
     """Iterate over shape mask methods."""
+    import geopandas as gpd
+
     if isinstance(shapes, gpd.GeoDataFrame):
         shapes = _geopandas_to_shape_list(shapes)
     if regular:
@@ -216,6 +220,8 @@ def shapes_to_masks(shapes: gpd.GeoDataFrame | list[gpd.GeoDataFrame], target, r
         A list of masks where points inside each geometry are 1, and those outside are xp.nan
 
     """
+    import geopandas as gpd
+
     if isinstance(shapes, gpd.GeoDataFrame):
         shapes = _geopandas_to_shape_list(shapes)
     if regular:
@@ -255,6 +261,8 @@ def shapes_to_mask(shapes, target, regular=True, **kwargs):
         A mask where points inside any geometry are 1, and those outside are xp.nan
 
     """
+    import geopandas as gpd
+
     if isinstance(shapes, gpd.GeoDataFrame):
         shapes = _geopandas_to_shape_list(shapes)
     if regular:
@@ -305,6 +313,7 @@ def _area_to_geodataframe(area: dict) -> gpd.GeoDataFrame:
         A GeoDataFrame containing a single bounding-box polygon.
 
     """
+    import geopandas as gpd
     from shapely.geometry import box
 
     required_keys = {"north", "south", "east", "west"}
@@ -355,7 +364,43 @@ def area_to_geodataframe_decorator(func):
     return wrapper
 
 
-@format_handler()
+def _spatial_format_handler(func):
+    """Apply format conversions without importing GeoPandas until it is needed."""
+
+    @functools.wraps(func)
+    def wrapper(*args, _auto_inputs_transform=True, **kwargs):
+        if not _auto_inputs_transform:
+            return func(*args, **kwargs)
+
+        bound = inspect.signature(func).bind_partial(*args, **kwargs)
+        kwarg_types: dict[str, T.Any] = {
+            "dataarray": (xr.Dataset, xr.DataArray),
+            "geodataframe": type(None),
+            "area": (dict, type(None)),
+        }
+        if func.__name__ == "mask":
+            kwarg_types.update(
+                {
+                    "mask_dim": (str, type(None)),
+                    "lat_key": (str, type(None)),
+                    "lon_key": (str, type(None)),
+                    "chunk": bool,
+                    "union_geometries": bool,
+                }
+            )
+        if bound.arguments.get("geodataframe") is not None:
+            import geopandas as gpd
+
+            kwarg_types["geodataframe"] = (gpd.GeoDataFrame, type(None))
+        if func.__name__ == "reduce":
+            kwarg_types["mask_arrays"] = (xr.DataArray, list, type(None))
+
+        return format_handler(kwarg_types=kwarg_types)(func)(*args, **kwargs)
+
+    return wrapper
+
+
+@_spatial_format_handler
 @area_to_geodataframe_decorator
 def mask(
     dataarray: xr.Dataset | xr.DataArray,
@@ -450,7 +495,7 @@ def mask(
     return out
 
 
-@format_handler()
+@_spatial_format_handler
 @area_to_geodataframe_decorator
 def reduce(
     dataarray: xr.Dataset | xr.DataArray,
@@ -668,12 +713,16 @@ def _reduce_dataarray_as_xarray(
     spatial_info = get_spatial_info(dataarray, lat_key=lat_key, lon_key=lon_key)
     # Get spatial info required by mask functions:
     mask_kwargs = {**mask_kwargs, **{key: spatial_info[key] for key in ["lat_key", "lon_key", "regular"]}}
-    # All touched only valid for rasterize method
+    requested_all_touched = mask_kwargs.get("all_touched", all_touched)
+    if not spatial_info["regular"] and requested_all_touched and mask_arrays is None and geodataframe is not None:
+        raise ValueError(
+            "all_touched=True is not supported for irregular grids. Use all_touched=False, provide a regular "
+            "contiguous grid, or precompute suitable masks."
+        )
+
+    # All touched is only valid for the rasterize method.
     if spatial_info["regular"]:
         mask_kwargs.setdefault("all_touched", all_touched)
-    else:
-        if all_touched:
-            logger.warning("all_touched only valid for regular data, ignoring")
     spatial_dims = spatial_info.get("spatial_dims")
 
     reduce_dims = spatial_dims + extra_reduce_dims

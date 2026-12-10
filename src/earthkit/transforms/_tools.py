@@ -795,6 +795,9 @@ def _time_group(dataarray: xr.Dataset | xr.DataArray, time_dim: str, frequency: 
     """Return what to group ``dataarray`` by for a time frequency."""
     if frequency == "calendarday":
         return calendar_day(dataarray[time_dim])
+    if frequency in {"week", "weekofyear"}:
+        # xarray 2026.12 removed these datetime components in favour of the ISO calendar
+        return dataarray[time_dim].dt.isocalendar().week.astype(int).rename(frequency)
     return f"{time_dim}.{frequency}"
 
 
