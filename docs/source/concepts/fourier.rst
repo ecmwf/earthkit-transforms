@@ -111,11 +111,86 @@ the mean (or a linear trend) before transforming, and applying a window function
 window to taper the ends of the record, both reduce this leakage at the cost of some frequency
 resolution.
 
+.. _fourier-convolution:
+
+Convolution
+^^^^^^^^^^^
+
+:func:`earthkit.transforms.convolve` convolves a data object with a 1-D window (or kernel) along
+one dimension, for example to smooth a time series with a running mean or a Hann window. The
+output has the same dimensions, coordinates and attributes as the input, and each output point is
+centred on its window: for a window of length ``k``, the point at index ``i`` combines the input
+points from ``i + s - (k - 1)`` to ``i + s``, where ``s = (k - 1) // 2``. The window is applied in
+reverse, which gives a true convolution. For a symmetric window this is the same as a weighted
+moving average. :func:`earthkit.transforms.temporal.convolve` does the same along the time
+dimension, which it detects automatically::
+
+   import numpy as np
+   import earthkit.transforms as ekt
+
+   window = np.hanning(29)
+   window /= window.sum()  # normalise, so the smoothed field keeps its mean
+
+   smoothed = ekt.convolve(dataarray, window, dim="longitude", how_boundary="periodic")
+   smoothed_series = ekt.temporal.convolve(dataarray, window, remove_partial_periods=True)
+
+Where the window overhangs the ends of the data, ``how_boundary`` sets the values used:
+
+- ``"zeropad"`` (default) treats the data as zero beyond its ends, so a normalised window gives
+  values that are biased towards zero near the ends. With
+  :func:`~earthkit.transforms.temporal.convolve`, ``remove_partial_periods=True`` drops those
+  time steps.
+- ``"periodic"`` wraps the data round, so the last point is followed by the first. This suits a
+  dimension that is cyclic, such as longitude on a global grid or the days of a climatology. A
+  window longer than the data wraps round too.
+
+``how_method`` chooses how the convolution is evaluated:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 15 25 60
+
+   * - Method
+     - Boundaries
+     - Behaviour
+   * - ``"direct"``
+     - ``"zeropad"``
+     - A dot product of the window with each stretch of the data, using xarray's ``rolling``. The
+       output dtype follows the type promotion of the inputs, so integer data with an integer
+       window stays integer. A ``NaN`` only affects the output points whose window includes it.
+       The cost grows with the length of the window.
+   * - ``"fft"``
+     - ``"zeropad"``, ``"periodic"``
+     - Uses the convolution theorem: the window and the data are transformed with `rfft`,
+       multiplied, and transformed back with `irfft`. The cost hardly depends on the length of the
+       window, so this is faster for long windows. The result is always float, a ``NaN``
+       anywhere along the dimension spreads to the whole of it (see the note on NaN handling
+       above), and the dimension must lie within a single dask chunk.
+   * - ``"auto"`` (default)
+     - as selected
+     - ``"fft"``, unless both inputs are non-float or the dimension is split over several dask
+       chunks, in which case ``"direct"``. As ``"direct"`` has no periodic boundary, those inputs
+       raise an error with ``how_boundary="periodic"``; rechunk the data, or cast it to float.
+
+The FFT method ignores the coordinate values along the dimension, so it doesn't need them to be
+regularly spaced. Neither method checks the spacing either: a convolution only has a consistent
+meaning when the data are sampled at regular intervals, so resample irregular data first.
+
 API reference
 ^^^^^^^^^^^^^
 
 The full signatures are documented in the API reference,
 :doc:`../autodocs/earthkit.transforms.fourier`.
+
+.. dropdown:: Show API documentation for ``convolve``
+
+   .. autofunction:: earthkit.transforms.convolve
+      :no-index:
+
+.. dropdown:: Show API documentation for ``temporal.convolve``
+
+   .. autofunction:: earthkit.transforms.temporal.convolve
+      :no-index:
 
 .. dropdown:: Show API documentation for ``fft``
 

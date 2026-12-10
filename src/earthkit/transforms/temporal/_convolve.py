@@ -11,27 +11,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import TypeVar
-
 import numpy as np
 import xarray as xr
 from earthkit.utils.decorators import format_handler
 from numpy.typing import ArrayLike
 
 from earthkit.transforms import _tools
+from earthkit.transforms._convolve import MethodT, _window_centre
 from earthkit.transforms._convolve import convolve as _convolve
+
 
 @format_handler()
 def convolve(
     dataarray: xr.Dataset | xr.DataArray,
-    window: np.typing.ArrayLike,
+    window: ArrayLike,
     time_dim: str | None = None,
     remove_partial_periods: bool = False,
-    **kwargs,
+    *,
+    how_method: MethodT = "auto",
+    how_label: str | None = None,
 ) -> xr.Dataset | xr.DataArray:
     """Centred convolution along the time dimension.
 
-    Time series are zero-padded at the boundaries.
+    This is a convenience wrapper around :func:`earthkit.transforms.convolve` which detects the
+    time dimension automatically from the metadata of the data object. Time series are
+    zero-padded at the boundaries.
 
     Parameters
     ----------
@@ -39,37 +43,28 @@ def convolve(
         First input to the convolution.
     window : array_like
         Second input to the convolution, a 1-D kernel.
-    time_dim : str
+    time_dim : str, optional
         Name of the time dimension, or coordinate, in the xarray object,
         default behaviour is to deduce time dimension from
         attributes of coordinates, then fall back to `"time"`.
+    remove_partial_periods : bool, default: False
+        If True, remove time steps affected by padding at the start and end.
     how_method : {"auto", "direct", "fft"}, default: "auto"
-        How the convolution is evaluated:
-
-        - ``"auto"``: automatically select a method based on the inputs.
-        - ``"direct"``: implementation as a windowed dot product. Propagates
-          ``NaN`` values locally.
-        - ``"fft"``: evaluated in the frequency domain via the convolution
-          theorem. Fastest for longer windows. Casts all inputs to float and
-          spreads ``NaN`` values across the time axis.
+        How the convolution is evaluated, see :func:`earthkit.transforms.convolve`.
     how_label : str | None, default: None
         Label to append to the name of the variable in the convoluted object,
         default is nothing.
-    remove_partial_periods : bool, default: False
-        If True, remove time steps affected by padding at the start and end.
-    **kwargs
-        Keyword arguments passed to :func:`earthkit.transforms.convolve`.
 
     Returns
     -------
     xarray.DataArray or xarray.Dataset (as provided)
     """
-    dim = _tools.get_dim_key(dataarray, "t") if time_dim is None else time_dim
-    kwargs["dim"] = dim
-    kwargs["how_boundary"] = "zeropad"
-    result = _convolve(dataarray, window, **kwargs)
-    if remove_partial_periods and (k := np.asarray(window).size) > 1:
-        start = k // 2
-        end = -((k - 1) // 2) or None  # avoid -0 for k==2
-        result = result.isel({dim: slice(start, end)})
+    if time_dim is None:
+        time_dim = _tools.get_dim_key(dataarray, "t")
+    result = _convolve(dataarray, window, time_dim, how_boundary="zeropad", how_method=how_method, how_label=how_label)
+    if remove_partial_periods:
+        # Output point i uses the input points from i + centre - (size - 1) to i + centre
+        size = np.shape(window)[0]
+        centre = _window_centre(size)
+        result = result.isel({time_dim: slice(size - 1 - centre, result.sizes[time_dim] - centre)})
     return result

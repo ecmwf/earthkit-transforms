@@ -12,17 +12,25 @@
 # limitations under the License.
 
 import warnings
-from typing import Callable, Literal, Mapping, TypeVar
+from typing import Any, Literal, TypeVar
 
-import numpy as np
 import xarray as xr
 from earthkit.utils.array import array_namespace
+from numpy.typing import ArrayLike
 
+from earthkit.transforms import _tools, fourier
 from earthkit.transforms._aggregate import how_label_rename
 
 T = TypeVar("T", xr.DataArray, xr.Dataset)
 BoundaryT = Literal["zeropad", "periodic"]
 MethodT = Literal["auto", "direct", "fft"]
+
+#: The combinations of method and boundary that are implemented.
+_METHODS: tuple[tuple[str, str], ...] = (
+    ("direct", "zeropad"),
+    ("fft", "zeropad"),
+    ("fft", "periodic"),
+)
 
 
 def convolve(dataarray: T, *_args, **kwargs) -> T:
@@ -40,16 +48,21 @@ def convolve(dataarray: T, *_args, **kwargs) -> T:
         How the signal is extended where the window overhangs:
 
         - ``"zeropad"``: the signal is extended with zeros.
-        - ``"periodic"``: the signal wraps around.
+        - ``"periodic"``: the signal wraps around. A window longer than the signal wraps
+          around too.
     how_method : {"auto", "direct", "fft"}, default: "auto"
         How the convolution is evaluated:
 
-        - ``"auto"``: automatically select a method based on the inputs.
-        - ``"direct"``: implementation as a windowed dot product. Propagates
-          ``NaN`` values locally.
-        - ``"fft"``: evaluated in the frequency domain via the convolution
-          theorem. Fastest for longer windows. Casts all inputs to float and
-          spreads ``NaN`` values across the entire convolution axis.
+        - ``"auto"``: ``"fft"``, unless both inputs are non-float or ``dim`` is split
+          over several dask chunks, in which case ``"direct"``.
+        - ``"direct"``: implementation as a windowed dot product. Only available with
+          ``how_boundary="zeropad"``. The output dtype follows the type promotion of the
+          inputs, and ``NaN`` values propagate locally.
+        - ``"fft"``: evaluated in the frequency domain via the convolution theorem, using
+          :func:`earthkit.transforms.fourier.rfft` and
+          :func:`earthkit.transforms.fourier.irfft`. Fastest for longer windows. Casts all
+          inputs to float, spreads ``NaN`` values across the entire convolution axis, and
+          needs ``dim`` to lie within a single dask chunk.
     how_label : str | None, default: None
         Label to append to the name of the variable in the convoluted object,
         default is nothing.
@@ -71,134 +84,109 @@ def convolve(dataarray: T, *_args, **kwargs) -> T:
     for :math:`i = 0, \dots, n - 1`. Note that signal and window indices run in
     opposite directions to obtain true convolution instead of cross-correlation.
     """
-    if isinstance(dataarray, xr.Dataset):
-        out_ds = xr.Dataset().assign_attrs(dataarray.attrs)
-        for var in dataarray.data_vars:
-            out_da = _convolve_dataarray(dataarray[var], *_args, **kwargs)
-            out_ds[out_da.name] = out_da
-        return out_ds
-    else:
-        return _convolve_dataarray(dataarray, *_args, **kwargs)
+    return _tools.map_dataarrays(_convolve_dataarray, dataarray, *_args, **kwargs)
+
+
+def _window_centre(size: int) -> int:
+    """Return the index of the window element aligned with each output point, ``s`` in the docs."""
+    return (size - 1) // 2
 
 
 def _convolve_dataarray(
     dataarray: xr.DataArray,
-    window: np.typing.ArrayLike,
+    window: ArrayLike,
     dim: str,
     *,
     how_boundary: BoundaryT = "zeropad",
     how_method: MethodT = "auto",
     how_label: str | None = None,
 ) -> xr.DataArray:
-    r"""Convolve a data array with a 1-D window along a single dimension.
-
-    Parameters
-    ----------
-    dataarray : xarray.DataArray
-        First input to the convolution.
-    window : array_like
-        Second input to the convolution, a 1-D kernel.
-    dim : str
-        Dimension along which to convolve the inputs.
-    how_boundary : {"zeropad", "periodic"}, default: "zeropad"
-        How the signal is extended where the window overhangs.
-    how_method : {"auto", "direct", "fft"}, default: "auto"
-        How the convolution is evaluated.
-    how_label : str | None, default: None
-        Label to append to the name of the variable in the convoluted object,
-        default is nothing.
-
-    Returns
-    -------
-    xarray.DataArray
-        Result of the convolution.
-    """
+    """Convolve a data array with a 1-D window along a single dimension, see :func:`convolve`."""
     if dim not in dataarray.dims:
         raise ValueError(f"dim={dim!r} not found in dataarray dimensions {dataarray.dims}")
 
-    xp = array_namespace(dataarray.data)
-    kernel = xp.asarray(window)
+    kernel = array_namespace(dataarray.data).asarray(window)
     if kernel.ndim != 1:
         raise ValueError(f"window must be 1-dimensional, got window.ndim={kernel.ndim}")
-    if kernel.size == 0:
+    if kernel.shape[0] == 0:
         raise ValueError("window must be non-empty")
 
     if how_method == "auto":
         # FFT is float-only and cannot operate along a dim split into multiple chunks
         is_float = dataarray.dtype.kind == "f" or kernel.dtype.kind == "f"
         is_multi_chunked = len(dataarray.chunksizes.get(dim, ())) > 1
-        how_method_proposed: MethodT = "fft" if is_float and not is_multi_chunked else "direct"
-        if (how_method_proposed, how_boundary) not in _CONVOLVE_METHODS:
+        how_method = "fft" if is_float and not is_multi_chunked else "direct"
+        if (how_method, how_boundary) not in _METHODS:
             raise RuntimeError(
                 f"Unable to auto-select a method for input and boundary {how_boundary!r}. "
                 "Please select a method and boundary combination explicitly."
             )
-        how_method = how_method_proposed
 
-    method = (how_method, how_boundary)
-    if method not in _CONVOLVE_METHODS:
-        available = ", ".join(f"{m!r} and {b!r}" for m, b in _CONVOLVE_METHODS)
+    if (how_method, how_boundary) not in _METHODS:
+        available = ", ".join(f"{m!r} and {b!r}" for m, b in _METHODS)
         raise ValueError(
             f"Unsupported combination of method and boundary: {how_method!r} and {how_boundary!r}. "
             f"Available combinations are: {available}"
         )
 
-    convolved = _CONVOLVE_METHODS[method](dataarray, kernel, dim)
-    convolved = how_label_rename(convolved, how_label=how_label)
-    return convolved
+    if how_method == "direct":
+        convolved = _convolve_direct_zeropad(dataarray, kernel, dim)
+    else:
+        convolved = _convolve_fft(dataarray, kernel, dim, how_boundary)
+    return how_label_rename(convolved, how_label=how_label)
 
 
-def _convolve_dataarray_direct_zeropad(dataarray, kernel, dim):
+def _convolve_direct_zeropad(dataarray: xr.DataArray, kernel: Any, dim: str) -> xr.DataArray:
     """Rolling dot product-based convolution with zero-padding at the boundary."""
-    kernel = kernel[::-1].copy()  # reverse kernel for true convolution
-    k = kernel.size
-    kernel_dim = f"__convolve_dim_{dim}"
-    kernel_da = xr.DataArray(kernel, dims=[kernel_dim])
+    kernel_dim = f"__convolve_window_{dim}"
+    # Reversing the window gives convolution instead of cross-correlation
+    kernel_da = xr.DataArray(array_namespace(kernel).flip(kernel), dims=[kernel_dim])
     return (
-        dataarray.rolling({dim: k}, center=True)
+        dataarray.rolling({dim: kernel.shape[0]}, center=True)
         .construct(kernel_dim, fill_value=dataarray.dtype.type(0))
         .dot(kernel_da, dim=kernel_dim)
     )
 
 
-def _convolve_array_fft(signal, kernel, axis, n, xp):
-    """Generic FFT-based convolution."""
-    if signal.dtype.kind != "f" or kernel.dtype.kind != "f":
+def _convolve_fft(dataarray: xr.DataArray, kernel: Any, dim: str, how_boundary: BoundaryT) -> xr.DataArray:
+    """FFT-based convolution, with a zero-padded or periodic boundary.
+
+    A transform of length ``n`` convolves periodically with period ``n``. Zero-padding uses a
+    transform long enough that the two ends of the signal do not wrap round onto each other.
+    """
+    if dataarray.dtype.kind != "f" or kernel.dtype.kind != "f":
         warnings.warn("FFT-based convolution casts inputs to float")
-    kernel_axis_pad = (xp.newaxis,) * (signal.ndim - axis - 1)
-    fft_sig = xp.fft.rfft(signal, axis=axis, n=n)
-    fft_ker = xp.fft.rfft(kernel, n=n)[(slice(None), *kernel_axis_pad)]
-    return xp.fft.irfft(fft_sig * fft_ker, axis=axis, n=n)
+    nsig, nker = dataarray.sizes[dim], kernel.shape[0]
+    if how_boundary == "periodic":
+        n = nsig
+        kernel = _wrap_window(kernel, n)
+    else:
+        n = nsig + nker - 1
+
+    # The frequency coordinate is not used, so a unit spacing avoids inferring it from the
+    # coordinate along dim, which may be irregular, repeated or missing.
+    freq_dim = f"__convolve_frequency_{dim}"
+    transform = {"dim": dim, "n": n, "freq_dim": freq_dim, "sample_spacing": 1.0}
+    spectrum = fourier.rfft(dataarray, **transform) * fourier.rfft(xr.DataArray(kernel, dims=[dim]), **transform)
+    convolved = fourier.irfft(spectrum, freq_dim, n=n, output_dim=dim)
+
+    start = _window_centre(nker)
+    if how_boundary == "periodic":
+        convolved = convolved.roll({dim: -start})
+    else:
+        convolved = convolved.isel({dim: slice(start, start + nsig)})
+    # The transforms drop the coordinates along dim, so keep everything but the values of the input
+    return dataarray.copy(data=convolved.transpose(*dataarray.dims).data)
 
 
-def _convolve_dataarray_fft_zeropad(dataarray, kernel, dim):
-    """FFT-based convolution with zero-padding at the boundary."""
-    xp = array_namespace(dataarray.data, kernel)
-    nsig = dataarray.sizes[dim]
-    nker = kernel.size
-    nfft = nsig + nker - 1
-    axis = dataarray.get_axis_num(dim)
-    convolved = _convolve_array_fft(dataarray.data, kernel, axis=axis, n=nfft, xp=xp)
-    # Consistent with direct implementation and centering convention of xarray
-    start = (nker - 1) // 2
-    slicer = [slice(None)] * dataarray.ndim
-    slicer[axis] = slice(start, start + nsig)
-    return dataarray.copy(data=convolved[tuple(slicer)])
+def _wrap_window(kernel: Any, n: int) -> Any:
+    """Wrap a window round onto ``n`` points, adding up the values that land on the same point.
 
-
-def _convolve_dataarray_fft_periodic(dataarray, kernel, dim):
-    """FFT-based convolution with periodic boundary condition."""
-    xp = array_namespace(dataarray.data, kernel)
-    nsig = dataarray.sizes[dim]
-    start = (kernel.size - 1) // 2
-    axis = dataarray.get_axis_num(dim)
-    convolved = _convolve_array_fft(dataarray.data, kernel, axis=axis, n=nsig, xp=xp)
-    convolved = xp.roll(convolved, -start, axis=axis)
-    return dataarray.copy(data=convolved)
-
-
-_CONVOLVE_METHODS: Mapping[tuple[MethodT, BoundaryT], Callable] = {
-    ("direct", "zeropad"): _convolve_dataarray_direct_zeropad,
-    ("fft", "zeropad"): _convolve_dataarray_fft_zeropad,
-    ("fft", "periodic"): _convolve_dataarray_fft_periodic,
-}
+    Periodic convolution with a window longer than the period is the same as periodic
+    convolution with the wrapped window.
+    """
+    if kernel.shape[0] <= n:
+        return kernel
+    xp = array_namespace(kernel)
+    padded = xp.concat([kernel, xp.zeros(-kernel.shape[0] % n, dtype=kernel.dtype)])
+    return xp.sum(xp.reshape(padded, (-1, n)), axis=0)

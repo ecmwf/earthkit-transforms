@@ -152,15 +152,7 @@ def reduce(
     # handle how as arg or kwarg
     kwargs["how"] = _args[0] if _args else kwargs.get("how", "mean")
 
-    if isinstance(dataarray, xr.Dataset):
-        out_ds = xr.Dataset().assign_attrs(dataarray.attrs)
-        for var in dataarray.data_vars:
-            out_da = _reduce_dataarray(dataarray[var], **kwargs)
-            out_ds[out_da.name] = out_da
-        return out_ds
-
-    out = _reduce_dataarray(dataarray, **kwargs)
-    return out
+    return _tools.map_dataarrays(_reduce_dataarray, dataarray, **kwargs)
 
 
 def rolling_reduce(dataarray: xr.Dataset | xr.DataArray, *_args, **kwargs) -> xr.Dataset | xr.DataArray:
@@ -193,14 +185,7 @@ def rolling_reduce(dataarray: xr.Dataset | xr.DataArray, *_args, **kwargs) -> xr
     xarray.DataArray or xarray.Dataset (as provided)
 
     """
-    if isinstance(dataarray, (xr.Dataset)):
-        out_ds = xr.Dataset().assign_attrs(dataarray.attrs)
-        for var in dataarray.data_vars:
-            out_da = _rolling_reduce_dataarray(dataarray[var], *_args, **kwargs)
-            out_ds[out_da.name] = out_da
-        return out_ds
-    else:
-        return _rolling_reduce_dataarray(dataarray, *_args, **kwargs)
+    return _tools.map_dataarrays(_rolling_reduce_dataarray, dataarray, *_args, **kwargs)
 
 
 def _rolling_reduce_dataarray(

@@ -56,3 +56,14 @@ def test_temporal_convolve_keeps_full_bounds_by_default(time_series, k):
     assert result.sizes["time"] == time_series.sizes["time"]
     assert result.time.values[0] == time_series.time.values[0]
     assert result.time.values[-1] == time_series.time.values[-1]
+
+
+def test_temporal_convolve_accepts_positional_time_dim(time_series):
+    window = np.ones(3, dtype=float)
+    result = temporal.convolve(time_series.rename(time="step"), window, "step", True)
+    assert result.sizes["step"] == time_series.sizes["time"] - 2
+
+
+def test_temporal_convolve_does_not_accept_a_boundary(time_series):
+    with pytest.raises(TypeError):
+        temporal.convolve(time_series, np.ones(3, dtype=float), how_boundary="periodic")

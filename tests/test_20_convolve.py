@@ -123,3 +123,90 @@ def test_convolve_raises_for_multidimensional_window(data_1d):
 def test_convolve_raises_for_empty_window(data_1d):
     with pytest.raises(ValueError, match="non-empty"):
         convolve(data_1d, [], "t")
+
+
+def _brute_force_convolve(values, window, boundary):
+    """Evaluate the centred convolution from its definition, along the last axis."""
+    n, k = values.shape[-1], len(window)
+    start = (k - 1) // 2
+    expected = np.zeros(values.shape, dtype=float)
+    for i in range(n):
+        for j in range(k):
+            index = i + start - j
+            if boundary == "periodic":
+                expected[..., i] += window[j] * values[..., index % n]
+            elif 0 <= index < n:
+                expected[..., i] += window[j] * values[..., index]
+    return expected
+
+
+@pytest.mark.parametrize("how_method, how_boundary", VALID_COMBINATIONS)
+@pytest.mark.parametrize("window_size", [1, 2, 5, 8, 9, 10, 17, 23])
+def test_convolve_matches_definition(how_method, how_boundary, window_size, data_3d):
+    # Window sizes run from shorter than the signal (length 9) to more than twice as long
+    window = np.random.default_rng(window_size).random(window_size)
+    result = convolve(data_3d, window, "t", how_method=how_method, how_boundary=how_boundary)
+    expected = _brute_force_convolve(data_3d.transpose("a", "b", "t").values, window, how_boundary)
+    np.testing.assert_allclose(result.transpose("a", "b", "t").values, expected, atol=1e-8)
+
+
+@pytest.mark.parametrize("how_method, how_boundary", VALID_COMBINATIONS)
+def test_convolve_keeps_coordinates_and_attributes(how_method, how_boundary, data_3d, window):
+    data = data_3d.assign_coords(t=np.arange(9) * 6, step=("t", np.arange(9)), a=[10, 20, 30])
+    data = data.rename("temperature").assign_attrs(units="K")
+    result = convolve(data, window, "t", how_method=how_method, how_boundary=how_boundary)
+    xr.testing.assert_identical(result.coords.to_dataset(), data.coords.to_dataset())
+    assert result.attrs == data.attrs
+    assert result.name == data.name
+
+
+@pytest.mark.parametrize("how_boundary", ["zeropad", "periodic"])
+@pytest.mark.parametrize("coord", [[0, 1, 2, 5, 6, 7, 20, 21, 22], [0] * 9])
+def test_convolve_fft_ignores_coordinate_spacing(how_boundary, coord, data_1d, window, caplog):
+    # The FFT frequencies are not used, so irregular or repeated coordinates are neither
+    # warned about nor rejected
+    data = data_1d.assign_coords(t=coord)
+    with caplog.at_level("WARNING"):
+        result = convolve(data, window, "t", how_method="fft", how_boundary=how_boundary)
+    assert not caplog.records
+    expected = convolve(data_1d, window, "t", how_method="fft", how_boundary=how_boundary)
+    np.testing.assert_allclose(result.values, expected.values, atol=1e-8)
+
+
+@pytest.mark.parametrize("how_method, how_boundary", VALID_COMBINATIONS)
+def test_convolve_dask_matches_numpy(how_method, how_boundary, data_3d, window):
+    pytest.importorskip("dask")
+    lazy = convolve(data_3d.chunk({"a": 1}), window, "t", how_method=how_method, how_boundary=how_boundary)
+    assert lazy.chunks is not None
+    expected = convolve(data_3d, window, "t", how_method=how_method, how_boundary=how_boundary)
+    xr.testing.assert_allclose(lazy.compute(), expected, atol=1e-8)
+
+
+def test_convolve_auto_uses_direct_when_dim_is_chunked(data_3d, window):
+    pytest.importorskip("dask")
+    result = convolve(data_3d.chunk({"t": 3}), window, "t")
+    expected = convolve(data_3d, window, "t", how_method="direct")
+    xr.testing.assert_allclose(result.compute(), expected, atol=1e-8)
+
+
+def test_convolve_dataset_keeps_attributes_and_labels_variables(data_1d, window):
+    dataset = xr.Dataset({"temperature": data_1d}, attrs={"source": "test"})
+    result = convolve(dataset, window, "t", how_label="smoothed")
+    assert list(result.data_vars) == ["temperature_smoothed"]
+    assert result.attrs == dataset.attrs
+
+
+def test_convolve_raises_for_unsupported_combination(data_1d, window):
+    with pytest.raises(ValueError, match="Unsupported combination"):
+        convolve(data_1d, window, "t", how_method="direct", how_boundary="periodic")
+
+
+def test_convolve_auto_raises_when_no_method_fits(window):
+    data = xr.DataArray(np.arange(9), dims=["t"])
+    with pytest.raises(RuntimeError, match="auto-select"):
+        convolve(data, np.array([1, 1, 1]), "t", how_boundary="periodic")
+
+
+def test_convolve_raises_for_missing_dim(data_1d, window):
+    with pytest.raises(ValueError, match="not found"):
+        convolve(data_1d, window, "x")
