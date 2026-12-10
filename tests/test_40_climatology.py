@@ -1,9 +1,15 @@
+import itertools
+
+import dask
+import dask.array
 import numpy as np
 import pandas as pd
 import pytest
 
 # from earthkit.data.core.temporary import temp_directory
 import xarray as xr
+from dask.diagnostics import CacheProfiler
+from dask.sizeof import sizeof
 
 from earthkit import data as ek_data
 from earthkit.transforms import climatology
@@ -667,6 +673,69 @@ def test_quantile_categories_local_lazy(lazy_climatology):
     result = climatology.quantile_categories(da, clim)
     assert result.chunksizes["time"] == da.chunksizes["time"]
     xr.testing.assert_identical(result.compute(), climatology.quantile_categories(da.compute(), clim.compute()))
+
+
+def test_quantile_categories_local_lazy_climatology_only():
+    """Data in memory is categorised by a lazily loaded climatology, with the same chunks throughout."""
+    da = _make_daily_clim_da()
+    clim = climatology.quantiles(da, [0.1, 0.9], frequency="month").compute()
+    with dask.config.set({"array.chunk-size": "1kiB"}):  # the data is larger than a chunk
+        result = climatology.quantile_categories(da, clim.chunk(month=1))
+    assert result.chunksizes["time"]
+    xr.testing.assert_identical(result.compute(), climatology.quantile_categories(da, clim))
+
+
+def test_quantile_categories_local_lazy_memory():
+    """Lazily loaded data is categorised a few chunks at a time, without holding its whole climatology."""
+    time = pd.date_range("2001-01-01", periods=1460, freq="D")
+    da = xr.DataArray(dask.array.zeros((1460, 50), chunks=(10, 50)), dims=["time", "x"], coords={"time": time})
+    clim = xr.DataArray(
+        np.ones((1, 12, 50)), dims=["quantile", "month", "x"], coords={"quantile": [0.5], "month": np.arange(1, 13)}
+    )
+    result = climatology.quantile_categories(da.rename("var"), clim.rename("var").chunk(month=1)).sum()
+    with CacheProfiler(metric=sizeof) as profiler:
+        result.compute(scheduler="sync")
+    held = [(r.cache_time, r.metric) for r in profiler.results] + [(r.free_time, -r.metric) for r in profiler.results]
+    peak = max(itertools.accumulate(size for _, size in sorted(held)))
+    assert peak < da.nbytes / 4
+
+
+@pytest.mark.parametrize("lazy_data, lazy_climatology", ((True, False), (False, True), (True, True)))
+def test_quantile_categories_local_lazy_forecast_times(lazy_data, lazy_climatology):
+    """Forecasts are categorised lazily by the groups of their two-dimensional valid times."""
+    init = pd.date_range("2000-01-01", periods=4, freq="MS").values
+    valid_time = init[:, None] + np.array([0, 20, 40], "timedelta64[D]")
+    da = xr.DataArray(
+        np.zeros((4, 3)), dims=["init", "step"], coords={"valid_time": (["init", "step"], valid_time)}, name="var"
+    )
+    months = np.arange(1, 13)
+    clim = xr.DataArray(
+        [np.where(months % 2, 1.0, -1.0)], dims=["quantile", "month"], coords={"quantile": [0.5], "month": months}
+    ).rename("var")
+    result = climatology.quantile_categories(
+        da.chunk(init=2) if lazy_data else da, clim.chunk(month=1) if lazy_climatology else clim, time_dim="valid_time"
+    )
+    assert result.chunks is not None
+    # The data is below the median of odd months and above that of even months
+    np.testing.assert_array_equal(result.values, da["valid_time"].dt.month % 2 == 0)
+
+
+@pytest.mark.parametrize("lazy_data, lazy_climatology", ((True, False), (False, True), (True, True)))
+def test_quantile_categories_local_lazy_lead_time_climatology(lazy_data, lazy_climatology):
+    """A forecast is categorised lazily by the quantiles of each of its lead times."""
+    time = pd.date_range("2000-01-31", periods=3, freq="D")  # 31 January, 1 and 2 February
+    da = xr.DataArray([0.0, 0.0, 0.0], dims=["step"], coords={"valid_time": ("step", time)}, name="var")
+    clim = xr.DataArray(
+        [[[1.0, -1.0, -1.0], [1.0, 1.0, -1.0]]],
+        dims=["quantile", "month", "step"],
+        coords={"quantile": [0.5], "month": [1, 2]},
+        name="var",
+    )
+    result = climatology.quantile_categories(
+        da.chunk(step=2) if lazy_data else da, clim.chunk(month=1) if lazy_climatology else clim, time_dim="valid_time"
+    )
+    assert result.chunks is not None
+    np.testing.assert_array_equal(result.values, [0, 0, 1])
 
 
 def test_quantile_categories_local_missing_groups():
