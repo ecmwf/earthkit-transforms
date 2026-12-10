@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from earthkit.transforms._convolve import convolve
+from earthkit.transforms.fourier import convolve
 
 VALID_COMBINATIONS = [
     ("direct", "zeropad"),

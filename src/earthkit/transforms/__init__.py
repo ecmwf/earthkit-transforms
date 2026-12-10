@@ -30,7 +30,7 @@ from earthkit.transforms import (
 )
 
 from ._aggregate import reduce, resample, rolling_reduce
-from ._convolve import convolve
+from .fourier import convolve
 
 # For backwards compatibility
 tools = _tools
