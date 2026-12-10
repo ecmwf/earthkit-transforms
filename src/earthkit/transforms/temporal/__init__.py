@@ -42,8 +42,8 @@ from ._aggregate import (
     std,
     sum,
 )
-from ._convolve import convolve
 from ._fourier import (
+    convolve,
     fft,
     fftfreq,
     fftshift,
