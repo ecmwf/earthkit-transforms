@@ -13,6 +13,8 @@
 
 """Ranking of the values of earthkit data objects along time."""
 
+import math
+
 import numpy as np
 import xarray as xr
 from earthkit.utils.decorators import format_handler
@@ -89,19 +91,56 @@ def rank(
 
 def _rank(values: np.ndarray, ascending: bool, tolerance: float) -> np.ndarray:
     """Rank the values along the last axis, see :func:`rank`."""
-    values = np.asarray(values, dtype=float)
-    if not ascending:
-        values = -values
-    size = values.shape[-1]
-    # A value ranks behind those lower than its threshold. Sort the values and thresholds
-    # together: a threshold then ranks behind the number of values that come before it.
-    thresholds = values - tolerance
-    is_threshold = np.arange(2 * size) >= size
-    # Of a value and a threshold that are equal, the value comes first if it is to count as lower
-    tie_break = is_threshold if tolerance > 0 else ~is_threshold
-    both = np.concatenate([values, thresholds], axis=-1)
-    order = np.lexsort((np.broadcast_to(tie_break, both.shape), both), axis=-1)
-    values_before = np.cumsum(order < size, axis=-1)
-    ranks = np.empty(both.shape)
-    np.put_along_axis(ranks, order, values_before + 1.0, axis=-1)
-    return np.where(np.isnan(values), np.nan, ranks[..., size:])
+    values = np.asarray(values)
+    integer_values = np.issubdtype(values.dtype, np.integer)
+    ranks = np.full(values.shape, np.nan, dtype=float)
+
+    for index in np.ndindex(values.shape[:-1]):
+        series = values[index]
+        series_ranks = np.full(series.shape, np.nan, dtype=float)
+        if integer_values:
+            candidates = np.sort(series)
+            size = candidates.shape[-1]
+            if math.isnan(tolerance):
+                series_ranks[:] = 1
+            elif tolerance == math.inf:
+                series_ranks[:] = 1
+            else:
+                minimum_difference = (
+                    -math.inf
+                    if tolerance == -math.inf
+                    else math.floor(tolerance) + 1
+                )
+                for source_index, source in enumerate(series):
+                    source_int = int(source)
+                    if minimum_difference == -math.inf:
+                        if ascending:
+                            count = np.searchsorted(candidates, source_int, side="left")
+                        else:
+                            count = size - np.searchsorted(candidates, source_int, side="right")
+                        series_ranks[source_index] = 1 + count
+                    elif ascending:
+                        count = np.searchsorted(candidates, source_int - minimum_difference, side="right")
+                        series_ranks[source_index] = 1 + count
+                    else:
+                        first_higher = np.searchsorted(candidates, source_int + minimum_difference, side="left")
+                        series_ranks[source_index] = 1 + size - first_higher
+        else:
+            finite = ~np.isnan(series)
+            candidates = np.sort(series[finite])
+            size = candidates.shape[-1]
+            for source_index, source in enumerate(series):
+                if np.isnan(source):
+                    continue
+                if ascending:
+                    threshold = source - tolerance
+                    count = np.searchsorted(candidates, threshold, side="left")
+                    series_ranks[source_index] = 1 + count
+                else:
+                    threshold = source + tolerance
+                    count = np.searchsorted(candidates, threshold, side="right")
+                    series_ranks[source_index] = 1 + size - count
+
+        ranks[index] = series_ranks
+
+    return ranks

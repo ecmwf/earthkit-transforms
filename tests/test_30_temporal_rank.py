@@ -24,6 +24,33 @@ def test_rank_of_unsigned_integers():
     np.testing.assert_array_equal(result.values, [3, 2, 1])
 
 
+def test_rank_preserves_adjacent_large_integers():
+    for dtype in (np.int64, np.uint64):
+        first = np.iinfo(dtype).max - 1 if np.dtype(dtype).kind == "u" else 2**53
+        second = first + 1
+        data = xr.DataArray(
+            np.array([first, second], dtype=dtype),
+            dims="time",
+            coords={"time": pd.date_range("2000-01-01", periods=2, freq="YS")},
+        )
+        np.testing.assert_array_equal(temporal.rank(data).values, [2, 1])
+
+        data = xr.DataArray(
+            np.array([second, first], dtype=dtype),
+            dims="time",
+            coords={"time": pd.date_range("2000-01-01", periods=2, freq="YS")},
+        )
+        np.testing.assert_array_equal(temporal.rank(data).values, [1, 2])
+
+
+def test_rank_does_not_count_unchanged_tolerance_thresholds():
+    data = xr.DataArray([1.0], dims="time")
+    np.testing.assert_array_equal(temporal.rank(data, tolerance=1e-20).values, [1])
+
+    infinities = xr.DataArray([np.inf], dims="time")
+    np.testing.assert_array_equal(temporal.rank(infinities, tolerance=1.0).values, [1])
+
+
 def test_rank_ascending_is_one_for_the_lowest_value():
     result = temporal.rank(_annual([3, 5, 5, 1]), ascending=True)
     np.testing.assert_array_equal(result.values, [2, 3, 3, 1])
