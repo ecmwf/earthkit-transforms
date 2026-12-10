@@ -205,7 +205,7 @@ def fft(
     Notes
     -----
     Variables of a Dataset that do not have the time dimension are passed through
-    untransformed. The time dimension becomes the last dimension of the result.
+    untransformed.
 
     """
     result = fourier.fft(

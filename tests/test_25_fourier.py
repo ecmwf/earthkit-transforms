@@ -626,3 +626,87 @@ def test_temporal_lowpass_filters_along_time_with_a_cutoff_in_hz():
     result = ekt.temporal.lowpass(da, cutoff=1 / (30 * 86400))
     np.testing.assert_allclose(result.values, annual, atol=1e-9)
     xr.testing.assert_equal(result["time"], da["time"])
+
+
+# ------------------------------------------------------------------------------------------
+# The dimension order of the input is maintained by every transform
+# ------------------------------------------------------------------------------------------
+def _cube(dims=("a", "t", "b"), shape=(4, 16, 5)):
+    rng = np.random.default_rng(1)
+    coords = {d: np.arange(n) * 1.0 for d, n in zip(dims, shape)}
+    return xr.DataArray(rng.standard_normal(shape), coords=coords, dims=dims, name="cube")
+
+
+@pytest.mark.parametrize("dim", ["a", "t", "b"])
+@pytest.mark.parametrize("func", ["fft", "rfft", "ihfft"])
+def test_forward_transforms_keep_dim_order(dim, func):
+    da = _cube()
+    result = getattr(_fourier, func)(da, dim=dim)
+    assert result.dims == tuple("frequency" if d == dim else d for d in da.dims)
+    # same values as the transform of a copy with the dimension moved last
+    expected = getattr(_fourier, func)(da.transpose(..., dim), dim=dim)
+    np.testing.assert_allclose(result.transpose(*expected.dims).values, expected.values)
+    np.testing.assert_allclose(result["frequency"].values, expected["frequency"].values)
+
+
+@pytest.mark.parametrize("dim", ["a", "t", "b"])
+@pytest.mark.parametrize(("forward", "inverse"), [("fft", "ifft"), ("rfft", "irfft"), ("ihfft", "hfft")])
+def test_inverse_transforms_keep_dim_order_and_roundtrip(dim, forward, inverse):
+    da = _cube()
+    spectrum = getattr(_fourier, forward)(da, dim=dim)
+    restored = getattr(_fourier, inverse)(spectrum, dim="frequency")
+    assert restored.dims == da.dims
+    np.testing.assert_allclose(np.real(restored.values), da.values, atol=1e-9)
+
+
+def test_keeps_dim_order_with_custom_output_dim_name():
+    da = _cube()
+    assert _fourier.fft(da, dim="t", freq_dim="freq").dims == ("a", "freq", "b")
+    assert _fourier.ifft(_fourier.fft(da, dim="t"), dim="frequency", output_dim="tau").dims == ("a", "tau", "b")
+
+
+@pytest.mark.parametrize("func", ["fftn", "rfftn"])
+@pytest.mark.parametrize("dims", [["a", "t"], ["t", "b"], ["a", "b"], ["b", "a"]])
+def test_nd_transforms_keep_dim_order(func, dims):
+    da = _cube()
+    result = getattr(_fourier, func)(da, dims=dims)
+    renamed = {d: f"{d}_frequency" for d in dims}
+    assert result.dims == tuple(renamed.get(d, d) for d in da.dims)
+    expected = getattr(_fourier, func)(da.transpose(..., *dims), dims=dims)
+    np.testing.assert_allclose(result.transpose(*expected.dims).values, expected.values)
+
+
+@pytest.mark.parametrize(("forward", "inverse"), [("fftn", "ifftn"), ("rfftn", "irfftn")])
+def test_nd_inverse_keeps_dim_order_and_roundtrips(forward, inverse):
+    da = _cube()
+    spectrum = getattr(_fourier, forward)(da, dims=["a", "t"])
+    restored = getattr(_fourier, inverse)(spectrum, dims=["a_frequency", "t_frequency"])
+    assert restored.dims == da.dims
+    np.testing.assert_allclose(np.real(restored.values), da.values, atol=1e-9)
+
+
+def test_dataset_variables_each_keep_their_own_dim_order():
+    first = _cube(("a", "t", "b"))
+    second = _cube(("b", "t"), (5, 16))
+    static = xr.DataArray([0.0, 1.0], dims=("location",), name="lsm")
+    result = _fourier.fft(xr.Dataset({"first": first, "second": second, "lsm": static}), dim="t")
+    assert result["first"].dims == ("a", "frequency", "b")
+    assert result["second"].dims == ("b", "frequency")
+    assert result["lsm"].dims == ("location",)
+
+
+def test_temporal_fft_keeps_dim_order():
+    times = pd.date_range("2000-01-01", periods=48, freq="h")
+    da = xr.DataArray(np.ones((3, 48, 2)), coords={"time": times}, dims=("lat", "time", "lon"))
+    assert ekt.temporal.fft(da).dims == ("lat", "frequency", "lon")
+    assert ekt.temporal.fft(da)["period"].dims == ("frequency",)
+
+
+def test_dim_order_kept_under_dask_without_copying_data():
+    pytest.importorskip("dask")
+    da = _cube(shape=(4, 16, 5)).chunk({"a": 2, "t": -1, "b": 5})
+    result = _fourier.fft(da, dim="t")
+    assert result.dims == ("a", "frequency", "b")
+    assert result.chunks[1] == (16,)
+    assert result.chunks[0] == (2, 2)
+    np.testing.assert_allclose(result.compute().values, _fourier.fft(da.compute(), dim="t").values)
