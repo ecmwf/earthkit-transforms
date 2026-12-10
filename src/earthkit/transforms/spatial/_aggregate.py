@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import typing as T
 from copy import deepcopy
 
@@ -363,7 +364,43 @@ def area_to_geodataframe_decorator(func):
     return wrapper
 
 
-@format_handler()
+def _spatial_format_handler(func):
+    """Apply format conversions without importing GeoPandas until it is needed."""
+
+    @functools.wraps(func)
+    def wrapper(*args, _auto_inputs_transform=True, **kwargs):
+        if not _auto_inputs_transform:
+            return func(*args, **kwargs)
+
+        bound = inspect.signature(func).bind_partial(*args, **kwargs)
+        kwarg_types: dict[str, T.Any] = {
+            "dataarray": (xr.Dataset, xr.DataArray),
+            "geodataframe": type(None),
+            "area": (dict, type(None)),
+        }
+        if func.__name__ == "mask":
+            kwarg_types.update(
+                {
+                    "mask_dim": (str, type(None)),
+                    "lat_key": (str, type(None)),
+                    "lon_key": (str, type(None)),
+                    "chunk": bool,
+                    "union_geometries": bool,
+                }
+            )
+        if bound.arguments.get("geodataframe") is not None:
+            import geopandas as gpd
+
+            kwarg_types["geodataframe"] = (gpd.GeoDataFrame, type(None))
+        if func.__name__ == "reduce":
+            kwarg_types["mask_arrays"] = (xr.DataArray, list, type(None))
+
+        return format_handler(kwarg_types=kwarg_types)(func)(*args, **kwargs)
+
+    return wrapper
+
+
+@_spatial_format_handler
 @area_to_geodataframe_decorator
 def mask(
     dataarray: xr.Dataset | xr.DataArray,
@@ -458,7 +495,7 @@ def mask(
     return out
 
 
-@format_handler()
+@_spatial_format_handler
 @area_to_geodataframe_decorator
 def reduce(
     dataarray: xr.Dataset | xr.DataArray,
