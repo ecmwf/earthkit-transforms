@@ -13,6 +13,7 @@
 
 import typing as T
 
+import numpy as np
 import xarray as xr
 from earthkit.utils.decorators import format_handler
 
@@ -32,6 +33,7 @@ def reduce(
     how: str | T.Callable | None = "mean",
     groupby_kwargs: dict | None = None,
     climatology_range: tuple | list | None = None,
+    leap_day: str | None = None,
     **reduce_kwargs,
 ):
     """Group data annually over a given `frequency` and reduce using the specified `how` method.
@@ -54,6 +56,10 @@ def reduce(
         `dayofyear`, `weekofyear`, `month`, `year`, etc. The full set of accepted options
         matches those supported by `earthkit.transforms._tools.groupby_time`. If not
         provided, the climatology is calculated over the entire period.
+        `calendarday` groups by calendar date instead of by day of the year: each day is
+        numbered as in a leap year, so that 29 February is day 60 and 1 March is day 61
+        in every year, where `dayofyear` numbers 1 March 60 or 61. The `360_day`
+        calendar is not supported by `calendarday`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on the
         frequency provided by `frequency`. If `bin_widths` is a sequence it defines the
@@ -64,6 +70,11 @@ def reduce(
     climatology_range : (list or tuple, optional)
         Start and end year of the period to be used for the reference climatology. Default
         is to use the entire time-series.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`.
+        Default is to reduce the 29 Februaries of the period like any other day, which are
+        a quarter as many. `interpolate` uses the mean of the climatologies of 28 February
+        and 1 March instead.
     groupby_kwargs : dict
         Any other kwargs that are accepted by `earthkit.transforms.aggregate.groupby_time`
     **reduce_kwargs :
@@ -97,9 +108,24 @@ def reduce(
             time_dim=time_dim,
             **groupby_kwargs,
         )
-        return _reduce(grouped_data, how=how, dim=time_dim, **reduce_kwargs)
+        return _fill_leap_day(_reduce(grouped_data, how=how, dim=time_dim, **reduce_kwargs), leap_day)
 
-    return _reduce(selection, how=how, dim=time_dim, **reduce_kwargs)
+    return _fill_leap_day(_reduce(selection, how=how, dim=time_dim, **reduce_kwargs), leap_day)
+
+
+def _fill_leap_day(climatology: xr.Dataset | xr.DataArray, leap_day: str | None) -> xr.Dataset | xr.DataArray:
+    """Apply the `leap_day` option of :func:`reduce` to a climatology."""
+    if leap_day is None:
+        return climatology
+    if leap_day != "interpolate":
+        raise ValueError(f"leap_day={leap_day!r} is not recognised, please select 'interpolate' or None.")
+    if "calendarday" not in climatology.dims:
+        raise ValueError("leap_day is only accepted for a climatology with frequency='calendarday'.")
+    with xr.set_options(keep_attrs=True):
+        leap_day_value = (climatology.sel(calendarday=59) + climatology.sel(calendarday=61)) / 2
+    # A period without leap years has no 29 February to replace
+    result = climatology.reindex(calendarday=np.union1d(climatology["calendarday"].values, [60]))
+    return result.where(result["calendarday"] != 60, leap_day_value)
 
 
 def mean(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
@@ -264,6 +290,13 @@ def daily_reduce(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
         array_namespace.
         Otherwise it can be any function which can be called in the form `f(x, axis=axis, **kwargs)`
         to return the result of reducing an array over an integer valued axis
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -279,7 +312,7 @@ def daily_reduce(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     xarray.DataArray
 
     """
-    _kwargs["frequency"] = "dayofyear"
+    _kwargs.setdefault("frequency", "dayofyear")
     return reduce(*_args, **_kwargs)
 
 
@@ -291,6 +324,13 @@ def daily_mean(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological mean. Must
         contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -318,6 +358,13 @@ def daily_median(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological median. Must
         contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -345,6 +392,13 @@ def daily_min(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological min. Must
         contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -372,6 +426,13 @@ def daily_max(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological max. Must
         contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -399,6 +460,13 @@ def daily_std(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological standard deviation.
         Must contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence

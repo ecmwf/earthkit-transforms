@@ -52,13 +52,14 @@ _PANDAS_FREQUENCIES = {
 _PANDAS_FREQUENCIES_R = {
     **{v: k for k, v in _PANDAS_FREQUENCIES.items()},
     # Add some additional aliases for reverse mapping
-    **{"month_start": "MS", "month_end": "ME", "week": "W", "day": "D"},
+    **{"month_start": "MS", "month_end": "ME", "week": "W", "day": "D", "calendarday": "D"},
 }
 
 #: The maximum limit of climatology time groups
 _BIN_MAXES = {
     "hour": 24,
     "dayofyear": 366,
+    "calendarday": 366,
     "weekofyear": 53,
     "month": 12,
     "season": 4,
@@ -172,7 +173,10 @@ def time_dim_decorator(func):
 GROUPBY_KWARGS = ["frequency", "bin_widths"]
 
 _INVALID_CLIMATOLOGY_FREQUENCIES = ["day"]
-VALID_CLIMATOLOGY_FREQUENCIES = ["dayofyear", "week", "weekofyear", "month"]
+VALID_CLIMATOLOGY_FREQUENCIES = ["dayofyear", "calendarday", "week", "weekofyear", "month"]
+
+#: The number of days before each month of a leap year
+_DAYS_BEFORE_MONTH = np.array([0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335])
 
 
 def groupby_kwargs_decorator(func: T.Callable | None = None, *, climatology: bool = False):
@@ -783,8 +787,29 @@ def _pandas_frequency_and_bins(
     return freq, bins
 
 
+def calendar_day(time: xr.DataArray) -> xr.DataArray:
+    """Return the day of the year that each time has in a leap year.
+
+    Unlike the day of the year, this number is the same for a calendar date in every year:
+    1 March is always day 61, and 29 February is day 60.
+    """
+    if time.dt.calendar == "360_day":
+        raise ValueError("calendarday grouping does not support the 360_day calendar.")
+    months = time.dt.month.values
+    days = time.dt.day.values
+    valid = ~np.isnan(months)
+    if valid.all():
+        values = _DAYS_BEFORE_MONTH[months.astype(int) - 1] + days
+    else:
+        values = np.full(months.shape, np.nan)
+        values[valid] = _DAYS_BEFORE_MONTH[months[valid].astype(int) - 1] + days[valid]
+    return xr.DataArray(values, coords=time.coords, dims=time.dims, name="calendarday")
+
+
 def _time_group(dataarray: xr.Dataset | xr.DataArray, time_dim: str, frequency: str) -> str | xr.DataArray:
     """Return what to group ``dataarray`` by for a time frequency."""
+    if frequency == "calendarday":
+        return calendar_day(dataarray[time_dim])
     if frequency in {"week", "weekofyear"}:
         # xarray 2026.12 removed these datetime components in favour of the ISO calendar
         return dataarray[time_dim].dt.isocalendar().week.astype(int).rename(frequency)
@@ -805,7 +830,8 @@ def groupby_time(
         The data object to group.
     frequency : str, optional
         The time frequency to group by (e.g. ``'month'``, ``'dayofyear'``,
-        ``'weekofyear'``). If not provided, it is inferred from the data.
+        ``'weekofyear'``), or ``'calendarday'`` for the day of the year numbered by
+        calendar date (see :func:`calendar_day`). If not provided, it is inferred from the data.
     bin_widths : int, optional
         Width of bins to use when grouping. If provided, :func:`groupby_bins`
         is used instead of a simple ``groupby``.
