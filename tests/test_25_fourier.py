@@ -617,6 +617,26 @@ def test_lowpass_keeps_dimension_order_and_passes_static_variables_through():
     xr.testing.assert_identical(result["mask"], ds["mask"])
 
 
+@pytest.mark.parametrize("with_data", [True, False])
+def test_lowpass_preserves_independent_dataset_coordinates(with_data):
+    climatology, slow = _daily_climatology()
+    ds = xr.Dataset(
+        {"t2m": climatology} if with_data else {},
+        coords={
+            "dayofyear": climatology["dayofyear"],
+            "station": xr.DataArray(["a", "b"], dims="station", attrs={"long_name": "station name"}),
+            "elevation": ("station", [100, 200]),
+        },
+        attrs={"source": "test"},
+    )
+    result = _fourier.lowpass(ds, "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    xr.testing.assert_identical(result.coords.to_dataset(), ds.coords.to_dataset())
+    assert result.sizes == ds.sizes
+    assert result.attrs == ds.attrs
+    if with_data:
+        np.testing.assert_allclose(result["t2m"].values, slow, atol=1e-9)
+
+
 def test_temporal_lowpass_filters_along_time_with_a_cutoff_in_hz():
     days = np.arange(730)
     annual = np.cos(2 * np.pi * days / 365)

@@ -1136,7 +1136,7 @@ def lowpass(
         return dataarray.map(
             lambda variable: lowpass(variable, dim, cutoff, sample_spacing, xp) if dim in variable.dims else variable,
             keep_attrs=True,
-        )
+        ).assign_coords(dataarray.coords)
 
     size = int(dataarray.sizes[dim])
     spacing, _ = _resolve_spacing(dataarray, dim, sample_spacing, None)
