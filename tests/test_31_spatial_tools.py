@@ -238,3 +238,33 @@ def test_select_area_unstructured_grid():
     )
     with pytest.raises(NotImplementedError):
         select_area(data, [90, 0, -90, 10], lat_key="latitude", lon_key="longitude")
+
+
+@pytest.mark.parametrize(
+    "west, east, grid_west, grid_east, expected",
+    [
+        # Inside the grid: unmoved only
+        (20, 40, -2.5, 357.5, [0.0]),
+        # West of Greenwich on a 0..360 grid: moved east only
+        (-70, -40, -2.5, 357.5, [360.0]),
+        # Across Greenwich on a 0..360 grid: both
+        (-10, 10, -2.5, 357.5, [0.0, 360.0]),
+        # On a grid that holds the meridian twice, 0 and 360: both copies
+        (-1, 1, -2.5, 362.5, [0.0, 360.0]),
+        (359, 361, -2.5, 362.5, [-360.0, 0.0]),
+        # 0..360 geometry on a -180..180 grid
+        (290, 320, -182.5, 177.5, [-360.0]),
+        # The whole globe in the other convention
+        (-180, 180, -2.5, 357.5, [0.0, 360.0]),
+        # Far away in longitude: moved by more than one turn
+        (-750, -720, -2.5, 357.5, [720.0, 1080.0]),
+        # Touching the edge of the grid counts as overlapping
+        (357.5, 360, -2.5, 357.5, [-360.0, 0.0]),
+        # No copy overlaps a regional grid
+        (100, 120, -20, 40, []),
+    ],
+)
+def test_longitude_shifts(west, east, grid_west, grid_east, expected):
+    from earthkit.transforms.spatial._tools import _longitude_shifts
+
+    assert _longitude_shifts(west, east, grid_west, grid_east) == expected

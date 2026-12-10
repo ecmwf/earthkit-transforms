@@ -13,16 +13,20 @@
 
 """Tools for selecting and reordering data on latitude-longitude grids.
 
+The longitude arithmetic of the spatial module is kept here, in small private functions, so that it
+can be replaced by equivalent functions from earthkit-geo once they are available.
+
 This module must not import geopandas or any other optional dependency, so that it can be used
 with the core installation of earthkit-transforms.
 """
 
+import math
 import typing as T
 
 import numpy as np
 import xarray as xr
 
-from earthkit.transforms._tools import get_dim_key
+from earthkit.transforms._tools import STANDARD_AXIS_KEYS, get_dim_key
 
 _FULL_ANGLE = 360.0
 
@@ -32,18 +36,77 @@ _TOLERANCE = 1e-6
 
 _AREA_KEYS = ("north", "west", "south", "east")
 
+#: Units of geographic longitude and latitude, lower case and without spaces or underscores. CF allows
+#: degrees_east and degrees_north and their variants, and plain degrees is common in practice.
+_LONGITUDE_UNITS = {"degreeseast", "degreeeast", "degreese", "degreee", "degrees", "degree", "deg", "°", "°e"}
+_LATITUDE_UNITS = {"degreesnorth", "degreenorth", "degreesn", "degreen", "degrees", "degree", "deg", "°", "°n"}
+
 
 def _longitude_offsets(longitudes: np.ndarray, west: float) -> np.ndarray:
     """Return how far east of ``west`` each longitude is, in degrees, in the range [0, 360).
 
     Longitudes within rounding error of ``west`` (or of ``west`` + 360) are given an offset of
     about zero, so that they start the window rather than end it.
-
-    This is the only place that does longitude arithmetic, so that it can be replaced by an
-    equivalent function from earthkit-geo once one is available.
     """
     offsets = np.mod(np.asarray(longitudes, dtype=float) - west, _FULL_ANGLE)
     return np.where(offsets > _FULL_ANGLE - _TOLERANCE, offsets - _FULL_ANGLE, offsets)
+
+
+def _longitude_shifts(west: float, east: float, grid_west: float, grid_east: float) -> list[float]:
+    """Return the multiples of 360 degrees by which a longitude range can be moved to overlap a grid.
+
+    A geometry from ``west`` to ``east`` covers the same places as its copies moved by any multiple of
+    360 degrees. The shifts returned are those whose copies overlap the longitudes of the grid, from
+    ``grid_west`` to ``grid_east``, edges included. For example, a box from -10 to 10 overlaps a grid
+    from 0 to 359 unmoved and moved by 360, so the shifts are 0 and 360. 0 is not returned if the
+    unmoved range does not overlap the grid.
+    """
+    first = math.ceil((grid_west - east) / _FULL_ANGLE - _TOLERANCE)
+    last = math.floor((grid_east - west) / _FULL_ANGLE + _TOLERANCE)
+    return [shift * _FULL_ANGLE for shift in range(first, last + 1)]
+
+
+def _normalised_units(units: T.Any) -> str:
+    return str(units).strip().lower().replace(" ", "").replace("_", "")
+
+
+def _is_geographic(coords: T.Mapping[T.Hashable, xr.DataArray], lat_key: str, lon_key: str) -> bool:
+    """Return whether latitude and longitude coordinates are geographic, in degrees.
+
+    Only geographic longitudes repeat every 360 degrees. Coordinates in a projection, which can have
+    any values, e.g. metres, must not be treated as longitudes. The coordinates are geographic unless
+    their metadata says otherwise or their values are out of range, and the longitude coordinate has at
+    least one sign of being a longitude: a ``standard_name`` of ``longitude``, units of degrees, or a
+    recognised name such as ``longitude`` or ``lon``.
+    """
+    for coord in coords.values():
+        grid_mapping_name = coord.attrs.get("grid_mapping_name")
+        if grid_mapping_name is not None and str(grid_mapping_name).strip().lower() != "latitude_longitude":
+            return False
+        crs_wkt = coord.attrs.get("crs_wkt") or coord.attrs.get("spatial_ref")
+        if isinstance(crs_wkt, str) and crs_wkt.lstrip().upper().startswith(("PROJCRS", "PROJCS")):
+            return False
+
+    lon, lat = coords[lon_key], coords[lat_key]
+    lon_standard_name = str(lon.attrs.get("standard_name", "")).strip().lower()
+    lat_standard_name = str(lat.attrs.get("standard_name", "")).strip().lower()
+    if lon_standard_name not in ("", "longitude") or lat_standard_name not in ("", "latitude"):
+        return False
+    lon_units = _normalised_units(lon.attrs.get("units", ""))
+    lat_units = _normalised_units(lat.attrs.get("units", ""))
+    if (lon_units and lon_units not in _LONGITUDE_UNITS) or (lat_units and lat_units not in _LATITUDE_UNITS):
+        return False
+
+    lon_values = np.asarray(lon.values, dtype=float)
+    lat_values = np.asarray(lat.values, dtype=float)
+    if lon_values.size == 0 or lat_values.size == 0 or np.isnan(lon_values).all() or np.isnan(lat_values).all():
+        return False
+    if np.nanmin(lon_values) < -_FULL_ANGLE or np.nanmax(lon_values) > _FULL_ANGLE:
+        return False
+    if np.nanmin(lat_values) < -90 - _TOLERANCE or np.nanmax(lat_values) > 90 + _TOLERANCE:
+        return False
+
+    return bool(lon_standard_name == "longitude" or lon_units or str(lon_key).lower() in STANDARD_AXIS_KEYS["x"])
 
 
 def _is_descending(longitudes: np.ndarray) -> bool:

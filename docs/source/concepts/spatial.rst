@@ -42,9 +42,26 @@ bounding box:
 The bounding box is converted internally to a single-polygon GeoDataFrame.
 Providing both ``area`` and ``geodataframe`` raises a ``ValueError``.
 
-.. note::
-   Areas that cross the anti-meridian (where ``west > east``) are not currently
-   supported.
+The bounding box, like any geometry, can use a different longitude convention from the data, e.g.
+``"west": -10`` on data with longitudes from 0 to 360, and an area that crosses the anti-meridian is
+given with ``west`` greater than ``east``, e.g. ``"west": 170, "east": -170``.
+
+
+Longitude conventions
+^^^^^^^^^^^^^^^^^^^^^
+
+Geometries and data often use different longitude conventions: country and region shapes are
+usually in -180 to 180, while GRIB on regular grids from MARS and the CDS is in 0 to 360.
+:func:`mask` and :func:`reduce` handle this for you. A geometry covers the same places as its copies
+moved east or west by 360 degrees, so each geometry is masked together with the copies that overlap
+the longitudes of the data. A geometry that crosses the point where the longitudes of the data wrap
+round, e.g. one crossing Greenwich on data from 0 to 360, is therefore masked on both sides of it,
+and a grid that holds a meridian twice, e.g. both 0 and 360, has both copies of it masked. The data
+and its coordinates are not changed.
+
+This only applies to geographic longitudes and latitudes, in degrees. Coordinates in a projection,
+e.g. ``projection_x_coordinate`` in metres, or data with a ``grid_mapping`` other than
+``latitude_longitude``, are masked as they are.
 
 
 Selecting an area and rolling longitudes
