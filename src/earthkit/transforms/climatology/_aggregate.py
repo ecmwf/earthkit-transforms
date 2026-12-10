@@ -937,24 +937,21 @@ def _climatology_of_time_steps(
     _, climatology_da = xr.align(dataarray, climatology_da, join="left", copy=False)
     group = _tools._time_group(dataarray, time_dim, clim_freq)
     groups = dataarray[group] if isinstance(group, str) else group
-    climatology_da = climatology_da.reindex({clim_freq: np.unique(groups.values)})
-    # If either is lazily loaded, so is the selection, with the chunks of the data: an eager selection
-    # would hold a climatology the size of lazily loaded data in memory
-    lazy = dataarray.chunks is not None or climatology_da.chunks is not None
-    if lazy:
+    # The position of each time step's group among the groups of the data
+    labels, positions = np.unique(groups.values, return_inverse=True)
+    climatology_da = climatology_da.reindex({clim_freq: labels})
+    positions = xr.Variable(groups.dims, positions.reshape(groups.shape))
+    # If either is lazily loaded, so is the selection: an eager selection would hold a climatology
+    # the size of lazily loaded data in memory. A selection takes its chunks from the indexer, so
+    # chunking the positions like the time steps of the data gives one task per chunk of the data.
+    if dataarray.chunks is not None or climatology_da.chunks is not None:
         data_chunks = {dim: sizes for dim, sizes in dataarray.chunksizes.items() if dim in climatology_da.dims}
-        # A selection has time chunks the size of the chunks of groups it is made from, so the groups
-        # are chunked like the time steps, rather than leaving a chunk for every few time steps
-        time_chunks = [size for dim in groups.dims for size in dataarray.chunksizes.get(dim, ())]
-        group_chunks = int(np.max(time_chunks, initial=0)) or -1
-        climatology_da = climatology_da.chunk({**(chunks or {}), **data_chunks, clim_freq: group_chunks})
-    # Select with the group labels alone and give the selection the time coordinate of the data,
+        climatology_da = climatology_da.chunk({**(chunks or {}), **data_chunks, clim_freq: -1})
+        positions = positions.chunk({dim: dataarray.chunksizes.get(dim, "auto") for dim in groups.dims})
+    # Select with the group positions alone and give the selection the time coordinate of the data,
     # so that the other coordinates of the data cannot conflict with those of the climatology
-    climatology_da = climatology_da.sel({clim_freq: xr.Variable(groups.dims, groups.data)})
-    climatology_da = climatology_da.assign_coords({time_dim: dataarray[time_dim].variable})
-    if lazy:
-        climatology_da = climatology_da.chunk({dim: dataarray.chunksizes.get(dim, "auto") for dim in groups.dims})
-    return climatology_da
+    climatology_da = climatology_da.isel({clim_freq: positions})
+    return climatology_da.assign_coords({time_dim: dataarray[time_dim].variable})
 
 
 def _update_anomaly_array(anomaly_array, original_array, var_name, name_tag, update_attrs, how_label=None):
