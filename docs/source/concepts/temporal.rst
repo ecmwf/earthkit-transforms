@@ -236,6 +236,11 @@ For transforms along a dimension other than time — a spatial FFT along longitu
 the n-dimensional transforms, use the generic :doc:`fourier` module, which names the dimension
 explicitly instead of detecting it.
 
+**Low-pass filtering**
+
+`temporal.lowpass` removes the variations faster than a cut-off frequency along the time dimension,
+for example to smooth a daily climatology — see :ref:`fourier-lowpass` on the :doc:`fourier` page.
+
 **Getting physical amplitudes and avoiding leakage**
 
 The transforms return the raw FFT coefficients (``norm="backward"`` by default), so recovering
