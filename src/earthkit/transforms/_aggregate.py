@@ -265,6 +265,7 @@ def _rolling_reduce_dataarray(
         if isinstance(weights, str):
             weights = _tools.standard_weights(dataarray, weights)
         data_windowed = _weighted_mean(dataarray, weights, lambda data: data.rolling(**rolling_kwargs).sum())
+        data_windowed = how_label_rename(data_windowed, how_label=reduce_kwargs.get("how_label"))
     else:
         # Create rolling groups:
         data_rolling = dataarray.rolling(**rolling_kwargs)
@@ -282,7 +283,9 @@ def _rolling_reduce_dataarray(
 def _weighted_mean(dataarray, weights, total: T.Callable):
     """Weighted mean of each group that `total` sums over, ignoring the weights of missing values."""
     with xr.set_options(keep_attrs=True):
-        result = total(dataarray * weights) / total(dataarray.notnull() * weights)
+        numerator = total(dataarray * weights)
+        denominator = total(dataarray.notnull() * weights)
+        result = numerator / denominator.where(denominator != 0)
     if isinstance(dataarray, xr.DataArray):
         result = result.rename(dataarray.name)
     return result
@@ -373,8 +376,9 @@ def resample(
             raise NotImplementedError("weights are only supported for a resampled mean (how='mean').")
         if isinstance(weights, str):
             weights = _tools.standard_weights(dataarray, weights, time_dim=time_dim)
+        sum_kwargs = {"skipna": skipna, **how_kwargs}
         result = _weighted_mean(
-            dataarray, weights, lambda data: data.resample(**kwargs).sum(dim=reduce_dims, skipna=skipna)
+            dataarray, weights, lambda data: data.resample(**kwargs).sum(*how_args, dim=reduce_dims, **sum_kwargs)
         )
     else:
         _resample = dataarray.resample(skipna=skipna, **kwargs)
