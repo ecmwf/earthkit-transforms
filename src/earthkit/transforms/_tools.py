@@ -787,7 +787,16 @@ def calendar_day(time: xr.DataArray) -> xr.DataArray:
     Unlike the day of the year, this number is the same for a calendar date in every year:
     1 March is always day 61, and 29 February is day 60.
     """
-    values = _DAYS_BEFORE_MONTH[time.dt.month.values - 1] + time.dt.day.values
+    if time.dt.calendar == "360_day":
+        raise ValueError("calendarday grouping does not support the 360_day calendar.")
+    months = time.dt.month.values
+    days = time.dt.day.values
+    valid = ~np.isnan(months)
+    if valid.all():
+        values = _DAYS_BEFORE_MONTH[months.astype(int) - 1] + days
+    else:
+        values = np.full(months.shape, np.nan)
+        values[valid] = _DAYS_BEFORE_MONTH[months[valid].astype(int) - 1] + days[valid]
     return xr.DataArray(values, coords=time.coords, dims=time.dims, name="calendarday")
 
 

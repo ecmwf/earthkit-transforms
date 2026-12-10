@@ -58,7 +58,8 @@ def reduce(
         provided, the climatology is calculated over the entire period.
         `calendarday` groups by calendar date instead of by day of the year: each day is
         numbered as in a leap year, so that 29 February is day 60 and 1 March is day 61
-        in every year, where `dayofyear` numbers 1 March 60 or 61.
+        in every year, where `dayofyear` numbers 1 March 60 or 61. The `360_day`
+        calendar is not supported by `calendarday`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on the
         frequency provided by `frequency`. If `bin_widths` is a sequence it defines the

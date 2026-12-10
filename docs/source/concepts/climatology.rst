@@ -41,6 +41,8 @@ each day as in a leap year: 29 February is day 60 and 1 March is day 61 in every
 
     climatology.daily_mean(dataarray, frequency="calendarday")
 
+``calendarday`` does not support the ``360_day`` calendar; use ``dayofyear`` instead.
+
 The climatology of 29 February is then calculated from a quarter as many days as the others. With
 ``leap_day="interpolate"`` it is the mean of the climatologies of 28 February and 1 March instead.
 `climatology.anomaly` compares each day with the climatology of its calendar date when it is
