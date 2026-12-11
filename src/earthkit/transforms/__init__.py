@@ -27,6 +27,7 @@ from earthkit.transforms import (
     fourier,
     spatial,
     temporal,
+    xsection,
 )
 
 from ._aggregate import reduce, resample, rolling_reduce
@@ -47,4 +48,5 @@ __all__ = [
     "rolling_reduce",
     "resample",
     "fourier",
+    "xsection",
 ]

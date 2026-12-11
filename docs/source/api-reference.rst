@@ -17,6 +17,7 @@ Subpackages
 - :doc:`autodocs/earthkit.transforms.spatial`
 - :doc:`autodocs/earthkit.transforms.climatology`
 - :doc:`autodocs/earthkit.transforms.ensemble`
+- :doc:`autodocs/earthkit.transforms.xsection`
 
 Modules
 -------

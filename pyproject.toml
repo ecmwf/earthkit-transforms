@@ -36,6 +36,10 @@ requires-python = ">=3.10"
 [project.optional-dependencies]
 all = [
   "earthkit-data~=1.0",
+  # earthkit.geo.polyline (used by the cross-section code) is not released yet: it needs
+  # an earthkit-geo release after 1.2.0
+  "earthkit-geo",
+  "earthkit-meteo>=1.3",
   "geopandas",
   "rasterio"  # Requires GDAL
 ]
