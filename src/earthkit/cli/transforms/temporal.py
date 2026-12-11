@@ -26,8 +26,12 @@ from earthkit.cli.standard_args import (
 
 from earthkit.cli.transforms._tools import _reduce_file
 
+#: The reductions HOW accepts: the reductions of xarray's resample that only need the dimensions to reduce
+#: over, which is how the reduce functions call them for data with a time dimension.
+HOW_CHOICES = ("mean", "median", "min", "max", "sum", "std", "var", "count", "prod")
+
 _agg_options = [
-    click.argument("how"),
+    click.argument("how", type=click.Choice(HOW_CHOICES), metavar="HOW"),
     source_options(positional=True),
     target_options(positional=True),
     profile_option,
@@ -50,8 +54,7 @@ _agg_options = [
 
 _AGG_HELP = """Aggregate data to {frequency} values.
 
-HOW is the reduction applied to each {period}'s data, e.g. 'mean', 'max', 'min' or 'sum'.
-Any xarray reduction method, earthkit-transforms method or numpy function name is accepted.
+HOW is the reduction applied to each {period}'s data, one of {how_choices}. Missing values are skipped.
 
 SOURCE: {source_help}
 
@@ -68,6 +71,7 @@ def _agg_command(frequency, period, *examples):
     help = _AGG_HELP.format(
         frequency=frequency,
         period=period,
+        how_choices=", ".join(f"'{how}'" for how in HOW_CHOICES),
         source_help=SOURCE_HELP,
         target_help=TARGET_HELP,
         examples="\n".join(f"    earthkit {frequency}-agg {example}" for example in examples),

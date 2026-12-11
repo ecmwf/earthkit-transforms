@@ -21,3 +21,4 @@ For more details see the :doc:`dimension detection guide <dimension-detection>`.
    ensemble
    fourier
    dimension-detection
+   cli

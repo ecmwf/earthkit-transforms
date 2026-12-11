@@ -13,3 +13,4 @@ to get a deeper understanding of how they work and how to use them effectively.
    temporal/index.rst
    spatial/index.rst
    climatology/index.rst
+   cli/index.rst

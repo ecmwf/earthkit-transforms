@@ -139,6 +139,36 @@ def test_cli_merges_sources(netcdf_file, tmp_path):
         np.testing.assert_allclose(result["t2m"].values, expected.values)
 
 
+@pytest.mark.parametrize("how", temporal_cli.HOW_CHOICES)
+def test_cli_how_choices(netcdf_file, tmp_path, how):
+    """Every reduction the help lists works."""
+    in_path, ds = netcdf_file
+    out_path = tmp_path / "out.nc"
+    _invoke(temporal_cli.monthly_agg, *_io(how, in_path, out_path))
+    expected = getattr(ds["t2m"].resample(time="MS"), how)()
+    with xr.open_dataset(out_path) as result:
+        np.testing.assert_allclose(result["t2m"].values, expected.values)
+
+
+@pytest.mark.parametrize("how", ("nanmean", "numpy.mean", "quantile", "MEAN"))
+def test_cli_invalid_how(netcdf_file, tmp_path, how):
+    in_path, _ = netcdf_file
+    result = CliRunner().invoke(temporal_cli.monthly_agg, [str(a) for a in _io(how, in_path, tmp_path / "out.nc")])
+    assert result.exit_code == 2
+    assert "Invalid value for 'HOW'" in result.output and "is not one of 'mean', 'median'" in result.output
+    assert not (tmp_path / "out.nc").exists()
+
+
+def test_cli_profile_with_netcdf(netcdf_file, tmp_path):
+    in_path, _ = netcdf_file
+    result = CliRunner().invoke(
+        temporal_cli.monthly_agg, [str(a) for a in _io("mean", in_path, tmp_path / "out.nc", "--profile", "mars")]
+    )
+    assert result.exit_code == 2
+    assert "--profile only applies to GRIB data, not to NetCDF input" in result.output
+    assert not (tmp_path / "out.nc").exists()
+
+
 def test_cli_missing_input(tmp_path):
     result = CliRunner().invoke(
         temporal_cli.yearly_agg,
