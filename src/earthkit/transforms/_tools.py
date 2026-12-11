@@ -89,6 +89,26 @@ def normalize_dims(dims: str | list[str] | None) -> list[str]:
     return list(dims)
 
 
+def map_dataarrays(
+    func: T.Callable[..., xr.DataArray],
+    dataarray: xr.Dataset | xr.DataArray,
+    *args,
+    **kwargs,
+) -> xr.Dataset | xr.DataArray:
+    """Apply a function written for a DataArray to a DataArray or to every variable of a Dataset.
+
+    For a Dataset, each result is stored under the name ``func`` gives it, so that a
+    ``how_label`` rename carries over, and the attributes of the Dataset are kept.
+    """
+    if not isinstance(dataarray, xr.Dataset):
+        return func(dataarray, *args, **kwargs)
+    out_ds = xr.Dataset().assign_attrs(dataarray.attrs)
+    for var in dataarray.data_vars:
+        out_da = func(dataarray[var], *args, **kwargs)
+        out_ds[out_da.name] = out_da
+    return out_ds
+
+
 def time_dim_decorator(func):
     @functools.wraps(func)
     def wrapper(
