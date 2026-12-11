@@ -544,6 +544,27 @@ def test_anomaly_lazy_data_eager_climatology():
     xr.testing.assert_identical(result.compute(), climatology.anomaly(da.compute(), clim))
 
 
+def test_anomaly_lazy_climatology_loaded_once():
+    """A lazily loaded climatology is loaded once, however many chunks the data has."""
+
+    class Source:  # an array on disk, counting how often it is loaded
+        shape, ndim, dtype, loads = (12, 5), 2, np.dtype(float), 0
+
+        def __getitem__(self, key):
+            Source.loads += 1
+            return np.zeros(self.shape)[key]
+
+    time = pd.date_range("2001-01-01", periods=730, freq="D")
+    da = xr.DataArray(dask.array.ones((730, 5), chunks=(73, 5)), dims=["time", "x"], coords={"time": time})
+    clim = xr.DataArray(
+        dask.array.from_array(Source(), chunks=-1), dims=["month", "x"], coords={"month": np.arange(1, 13)}
+    )
+    result = climatology.anomaly(da.rename("var"), clim.rename("var"))
+    Source.loads = 0
+    np.testing.assert_array_equal(result.values, 1)
+    assert Source.loads == 1
+
+
 def test_anomaly_lazy_climatology_of_part_of_the_grid():
     """Points the climatology does not cover have missing anomalies, as for eager data."""
     time = pd.date_range("2000-01-01", periods=24, freq="MS")

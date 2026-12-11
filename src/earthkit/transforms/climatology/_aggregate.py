@@ -1006,6 +1006,9 @@ def _climatology_of_time_steps(
     if lazy:
         data_chunks = {dim: sizes for dim, sizes in dataarray.chunksizes.items() if dim in climatology_da.dims}
         climatology_da = climatology_da.chunk({**(chunks or {}), **data_chunks, clim_freq: -1})
+        # Keep each chunk of the climatology a task of its own, shared by the selections: dask otherwise
+        # merges loading the climatology into every selection, loading it once per chunk of the data
+        climatology_da = climatology_da.map_blocks(lambda block: block, template=climatology_da)
     if by_chunk:
         groups = groups.chunk(time_chunks)
     # The position of each time step's group among the groups of the data. These are found chunk by
