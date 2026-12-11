@@ -106,7 +106,11 @@ select = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["earthkit.transforms", "earthkit.cli"]
+# The package and all of its sub-packages. earthkit.transforms.aggregate is deprecated but is still
+# imported by earthkit.transforms, so it must be shipped until it is removed in version 2.0.
+# earthkit.cli is a namespace package shared by all earthkit packages (earthkit-utils provides the
+# `earthkit` command), so only the commands of earthkit-transforms, earthkit.cli.transforms, are shipped.
+include = ["earthkit.transforms", "earthkit.transforms.*", "earthkit.cli.transforms", "earthkit.cli.transforms.*"]
 where = ["src/"]
 
 [tool.setuptools_scm]

@@ -11,8 +11,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import typing as T
 
+import numpy as np
 import xarray as xr
 from earthkit.utils.decorators import format_handler
 
@@ -32,6 +34,7 @@ def reduce(
     how: str | T.Callable | None = "mean",
     groupby_kwargs: dict | None = None,
     climatology_range: tuple | list | None = None,
+    leap_day: str | None = None,
     **reduce_kwargs,
 ):
     """Group data annually over a given `frequency` and reduce using the specified `how` method.
@@ -54,6 +57,10 @@ def reduce(
         `dayofyear`, `weekofyear`, `month`, `year`, etc. The full set of accepted options
         matches those supported by `earthkit.transforms._tools.groupby_time`. If not
         provided, the climatology is calculated over the entire period.
+        `calendarday` groups by calendar date instead of by day of the year: each day is
+        numbered as in a leap year, so that 29 February is day 60 and 1 March is day 61
+        in every year, where `dayofyear` numbers 1 March 60 or 61. The `360_day`
+        calendar is not supported by `calendarday`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on the
         frequency provided by `frequency`. If `bin_widths` is a sequence it defines the
@@ -64,6 +71,11 @@ def reduce(
     climatology_range : (list or tuple, optional)
         Start and end year of the period to be used for the reference climatology. Default
         is to use the entire time-series.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`.
+        Default is to reduce the 29 Februaries of the period like any other day, which are
+        a quarter as many. `interpolate` uses the mean of the climatologies of 28 February
+        and 1 March instead.
     groupby_kwargs : dict
         Any other kwargs that are accepted by `earthkit.transforms.aggregate.groupby_time`
     **reduce_kwargs :
@@ -97,9 +109,24 @@ def reduce(
             time_dim=time_dim,
             **groupby_kwargs,
         )
-        return _reduce(grouped_data, how=how, dim=time_dim, **reduce_kwargs)
+        return _fill_leap_day(_reduce(grouped_data, how=how, dim=time_dim, **reduce_kwargs), leap_day)
 
-    return _reduce(selection, how=how, dim=time_dim, **reduce_kwargs)
+    return _fill_leap_day(_reduce(selection, how=how, dim=time_dim, **reduce_kwargs), leap_day)
+
+
+def _fill_leap_day(climatology: xr.Dataset | xr.DataArray, leap_day: str | None) -> xr.Dataset | xr.DataArray:
+    """Apply the `leap_day` option of :func:`reduce` to a climatology."""
+    if leap_day is None:
+        return climatology
+    if leap_day != "interpolate":
+        raise ValueError(f"leap_day={leap_day!r} is not recognised, please select 'interpolate' or None.")
+    if "calendarday" not in climatology.dims:
+        raise ValueError("leap_day is only accepted for a climatology with frequency='calendarday'.")
+    with xr.set_options(keep_attrs=True):
+        leap_day_value = (climatology.sel(calendarday=59) + climatology.sel(calendarday=61)) / 2
+    # A period without leap years has no 29 February to replace
+    result = climatology.reindex(calendarday=np.union1d(climatology["calendarday"].values, [60]))
+    return result.where(result["calendarday"] != 60, leap_day_value)
 
 
 def mean(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
@@ -264,6 +291,13 @@ def daily_reduce(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
         array_namespace.
         Otherwise it can be any function which can be called in the form `f(x, axis=axis, **kwargs)`
         to return the result of reducing an array over an integer valued axis
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -279,7 +313,7 @@ def daily_reduce(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     xarray.DataArray
 
     """
-    _kwargs["frequency"] = "dayofyear"
+    _kwargs.setdefault("frequency", "dayofyear")
     return reduce(*_args, **_kwargs)
 
 
@@ -291,6 +325,13 @@ def daily_mean(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological mean. Must
         contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -318,6 +359,13 @@ def daily_median(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological median. Must
         contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -345,6 +393,13 @@ def daily_min(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological min. Must
         contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -372,6 +427,13 @@ def daily_max(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological max. Must
         contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -399,6 +461,13 @@ def daily_std(*_args, **_kwargs) -> xr.Dataset | xr.DataArray:
     dataarray : xarray.DataArray
         The DataArray over which to calculate the climatological standard deviation.
         Must contain a `time` dimension.
+    frequency : str (optional)
+        `dayofyear` (default) groups the days by day of the year, in which a calendar date
+        after February has a different number in a leap year. `calendarday` groups them by
+        calendar date, see :func:`reduce`.
+    leap_day : str (optional)
+        How to calculate the climatology of 29 February when `frequency` is `calendarday`,
+        see :func:`reduce`.
     bin_widths : int or list (optional)
         If `bin_widths` is an `int`, it defines the width of each group bin on
         the frequency provided by `frequency`. If `bin_widths` is a sequence
@@ -807,6 +876,82 @@ def _anomaly_dataarray(
     """
     reduce_kwargs.setdefault("how", "mean")
     var_name = dataarray.name
+    climatology_da = _climatology_dataarray(climatology, var_name, climatology_how_tag)
+
+    # If frequency not defined, it is deduced from the climatology.
+    # This is somewhat hardcoded, but it is best practice, so for now it can stay here
+    for clim_freq in _tools.VALID_CLIMATOLOGY_FREQUENCIES:
+        if clim_freq in climatology_da.dims:
+            break
+    else:
+        clim_freq = "year"
+
+    groupby_kwargs = groupby_kwargs or {}
+    if groupby_kwargs.get("frequency") == "climatology":
+        groupby_kwargs["frequency"] = clim_freq
+
+    # Annual anomalies are simpler and do not need to be subtracted from before resampling
+    frequency = groupby_kwargs.get("frequency")
+    if clim_freq != "year" and frequency != "year" and groupby_kwargs.get("bin_widths") is not None:
+        raise ValueError(f"bin_widths cannot be used with a climatology grouped by {clim_freq}")
+
+    if frequency is None:
+        if clim_freq == "year":
+            # If frequency is None, and clim frequency is year, then we can just take the difference
+            anomaly_array = dataarray - climatology_da
+            if relative:
+                anomaly_array = (anomaly_array / climatology_da) * 100.0
+        else:
+            # If clim_freq is not year, then each time step is compared with the climatology of its group
+            climatology_da = _climatology_of_time_steps(dataarray, climatology_da, clim_freq, str(time_dim))
+            anomaly_array = dataarray - climatology_da
+            if relative:
+                anomaly_array = (anomaly_array / climatology_da) * 100.0
+            anomaly_array = anomaly_array.broadcast_like(dataarray)
+
+    elif frequency == "year":
+        anomaly_array = (
+            _temporal_reduce(dataarray, time_dim=time_dim, **groupby_kwargs, **reduce_kwargs) - climatology_da
+        )
+
+        if relative:
+            anomaly_array = (anomaly_array / climatology_da) * 100.0
+
+    else:
+        if clim_freq == "year":
+            anomaly_array = dataarray - climatology_da
+            if relative:
+                anomaly_array = (anomaly_array / climatology_da) * 100.0
+        else:
+            # Each time step is compared with the climatology of its group before resampling
+            climatology_da = _climatology_of_time_steps(dataarray, climatology_da, clim_freq, str(time_dim))
+            anomaly_array = dataarray - climatology_da
+
+            if relative:
+                anomaly_array = (anomaly_array / climatology_da) * 100.0
+
+            # The broadcast_like is probably not necessary as the _temporal_reduce should take care
+            # of things, but it is a useful safeguard against any potential changes in downstream processing
+            anomaly_array = anomaly_array.broadcast_like(dataarray)
+
+        anomaly_array = _temporal_reduce(anomaly_array, time_dim=time_dim, **groupby_kwargs, **reduce_kwargs)
+
+    if relative:
+        name_tag = "relative anomaly"
+        update_attrs = {"units": "%"}
+    else:
+        name_tag = "anomaly"
+        update_attrs = {}
+
+    return _update_anomaly_array(anomaly_array, dataarray, var_name, name_tag, update_attrs, how_label=how_label)
+
+
+def _climatology_dataarray(
+    climatology: xr.Dataset | xr.DataArray,
+    var_name: T.Hashable,
+    climatology_how_tag: str = "",
+) -> xr.DataArray:
+    """Return the climatology variable that matches the data variable `var_name`."""
     if isinstance(climatology, xr.Dataset):
         if var_name in climatology:
             climatology_da = climatology[var_name]
@@ -825,88 +970,59 @@ def _anomaly_dataarray(
             else:
                 raise ValueError(
                     "Could not find a variable in the climatology dataset that matches "
-                    f"the name of the anomaly dataarray: {var_name}"
+                    f"the name of the dataarray: {var_name}"
                 )
     else:
         climatology_da = climatology
+    return climatology_da
 
-    # If frequency not defined, it is deduced from the climatology.
-    # This is somewhat hardcoded, but it is best practice, so for now it can stay here
-    for clim_freq in _tools.VALID_CLIMATOLOGY_FREQUENCIES:
-        if clim_freq in climatology_da.dims:
-            break
-    else:
-        clim_freq = "year"
 
-    groupby_kwargs = groupby_kwargs or {}
-    if groupby_kwargs.get("frequency") == "climatology":
-        groupby_kwargs["frequency"] = clim_freq
+def _climatology_of_time_steps(
+    dataarray: xr.DataArray,
+    climatology_da: xr.DataArray,
+    clim_freq: str,
+    time_dim: str,
+    chunks: dict | None = None,
+) -> xr.DataArray:
+    """Return the climatology of each time step of the data, from a climatology grouped by `clim_freq`.
 
-    # Annual anomalies are simpler and do not need to be subtracted from before resampling
-    frequency = groupby_kwargs.get("frequency")
-    clim_groupby_kwargs = {k: v for k, v in groupby_kwargs.items() if k != "frequency"}
-
-    if frequency is None:
-        if clim_freq == "year":
-            # If frequency is None, and clim frequency is year, then we can just take the difference
-            anomaly_array = dataarray - climatology_da
-            if relative:
-                anomaly_array = (anomaly_array / climatology_da) * 100.0
-        else:
-            # If clim_freq is not year, then we need to groupby the dataarray before taking
-            # the difference
-            anomaly_array = (
-                groupby_time(dataarray, time_dim=time_dim, frequency=clim_freq, **clim_groupby_kwargs) - climatology_da
-            )
-            if relative:
-                anomaly_array = (
-                    groupby_time(anomaly_array, time_dim=time_dim, frequency=clim_freq, **clim_groupby_kwargs)
-                    / climatology_da
-                    * 100.0
-                )
-            anomaly_array = anomaly_array.broadcast_like(dataarray)
-
-    elif frequency == "year":
-        anomaly_array = (
-            _temporal_reduce(dataarray, time_dim=time_dim, **groupby_kwargs, **reduce_kwargs) - climatology_da
-        )
-
-        if relative:
-            anomaly_array = (anomaly_array / climatology_da) * 100.0
-
-    else:
-        if clim_freq == "year":
-            anomaly_array = dataarray - climatology_da
-            if relative:
-                anomaly_array = (anomaly_array / climatology_da) * 100.0
-        else:
-            # Need to group the dataarray to the same frequency as the climatology before taking the difference,
-            # and then broadcast back to the original dataarray dimensions
-            anomaly_array = (
-                groupby_time(dataarray, time_dim=time_dim, frequency=clim_freq, **clim_groupby_kwargs) - climatology_da
-            )
-
-            if relative:
-                anomaly_array = (
-                    groupby_time(anomaly_array, time_dim=time_dim, frequency=clim_freq, **clim_groupby_kwargs)
-                    / climatology_da
-                    * 100.0
-                )
-
-            # The broadcast_like is probably not necessary as the _temporal_reduce should take care
-            # of things, but it is a useful safeguard against any potential changes in downstream processing
-            anomaly_array = anomaly_array.broadcast_like(dataarray)
-
-        anomaly_array = _temporal_reduce(anomaly_array, time_dim=time_dim, **groupby_kwargs, **reduce_kwargs)
-
-    if relative:
-        name_tag = "relative anomaly"
-        update_attrs = {"units": "%"}
-    else:
-        name_tag = "anomaly"
-        update_attrs = {}
-
-    return _update_anomaly_array(anomaly_array, dataarray, var_name, name_tag, update_attrs, how_label=how_label)
+    The climatology of each time step's group is selected in one step, as groupby arithmetic creates a
+    task for every few time steps when the data or the climatology is lazily loaded. Points and groups
+    that the climatology does not cover are given missing values. `chunks` gives the chunks of the
+    dimensions of the climatology that the data does not have.
+    """
+    _, climatology_da = xr.align(dataarray, climatology_da, join="left", copy=False)
+    group = _tools._time_group(dataarray, time_dim, clim_freq)
+    groups = (dataarray[group] if isinstance(group, str) else group).compute()
+    labels = np.unique(groups)
+    climatology_da = climatology_da.reindex({clim_freq: labels})
+    # If either is lazily loaded, so is the selection: an eager selection would hold a climatology
+    # the size of lazily loaded data in memory. A selection takes its chunks from the indexer, so
+    # chunking the groups like the time steps of the data gives one task per chunk of the data.
+    lazy = dataarray.chunks is not None or climatology_da.chunks is not None
+    # dask only selects by lazy positions along a single dimension that the climatology does not have
+    by_chunk = lazy and groups.ndim == 1 and groups.dims[0] not in climatology_da.dims
+    time_chunks = {dim: dataarray.chunksizes.get(dim, "auto") for dim in groups.dims}
+    if lazy:
+        data_chunks = {dim: sizes for dim, sizes in dataarray.chunksizes.items() if dim in climatology_da.dims}
+        climatology_da = climatology_da.chunk({**(chunks or {}), **data_chunks, clim_freq: -1})
+        # Keep each chunk of the climatology a task of its own, shared by the selections: dask otherwise
+        # merges loading the climatology into every selection, loading it once per chunk of the data
+        climatology_da = climatology_da.map_blocks(lambda block: block, template=climatology_da)
+    if by_chunk:
+        groups = groups.chunk(time_chunks)
+    # The position of each time step's group among the groups of the data. These are found chunk by
+    # chunk: each selection then waits for a task of its own, without which dask's threaded scheduler
+    # runs every selection as soon as the climatology is ready and holds them all in memory.
+    positions = xr.apply_ufunc(
+        functools.partial(np.searchsorted, labels), groups, dask="parallelized", output_dtypes=[np.intp]
+    )
+    # Select with the group positions alone and give the selection the time coordinate of the data,
+    # so that the other coordinates of the data cannot conflict with those of the climatology
+    climatology_da = climatology_da.isel({clim_freq: positions.variable})
+    if lazy and not by_chunk:
+        climatology_da = climatology_da.chunk(time_chunks)
+    return climatology_da.assign_coords({time_dim: dataarray[time_dim].variable})
 
 
 def _update_anomaly_array(anomaly_array, original_array, var_name, name_tag, update_attrs, how_label=None):
@@ -1018,3 +1134,114 @@ def auto_anomaly(
     )
 
     return anomaly(dataarray, climatology, *_args, relative=relative, **_kwargs)
+
+
+@format_handler()
+def quantile_categories(
+    dataarray: xr.Dataset | xr.DataArray,
+    climatology: xr.Dataset | xr.DataArray,
+    **_kwargs,
+) -> xr.Dataset | xr.DataArray:
+    """Categorise data by the climatological quantiles it falls between.
+
+    Each value is assigned the number of climatological quantiles that it is greater than or equal to,
+    so `N` quantiles give the categories `0`, below the lowest quantile, to `N`, at or above the highest
+    quantile. A value equal to a quantile falls in the category above it. For example, the terciles
+    give the below-normal, near-normal and above-normal categories `0`, `1` and `2`.
+
+    Parameters
+    ----------
+    dataarray : xarray.DataArray
+        The DataArray to categorise. Must contain a time dimension indicated by time_dim
+        if the climatology is grouped by a time frequency.
+    climatology : xarray.DataArray
+        Reference climatological quantiles against which the data is categorised, with a
+        `quantile` or `percentile` dimension, as returned by
+        `earthkit.transforms.climatology.quantiles` and `earthkit.transforms.climatology.percentiles`.
+        If the climatology is grouped by `dayofyear`, `week`, `weekofyear` or `month`, each time
+        step is compared with the quantiles of its group.
+    quantile_dim : str (optional)
+        Name of the quantile dimension in the climatology, default behaviour is to use
+        `quantile` or `percentile`.
+    time_dim : str (optional)
+        Name of the time dimension in the data object, default behaviour is to detect the
+        time dimension from the input object
+    climatology_how_tag : str (optional)
+        Tag to identify the climatology variable in the climatology dataset
+    how_label : str (optional)
+        Label to append to the variable name of the categories dataarray
+
+    Returns
+    -------
+    xarray.DataArray
+        The categories, with the dimensions of the input data. Values are missing where the data,
+        or any of the quantiles it is compared with, are missing.
+
+    """
+    if isinstance(dataarray, xr.Dataset):
+        out_ds = xr.Dataset().assign_attrs(dataarray.attrs)
+        for var in dataarray.data_vars:
+            out_da = _quantile_categories_dataarray(dataarray[var], climatology, **_kwargs)
+            out_ds[out_da.name] = out_da
+        return out_ds
+    else:
+        return _quantile_categories_dataarray(dataarray, climatology, **_kwargs)
+
+
+@_tools.time_dim_decorator
+def _quantile_categories_dataarray(
+    dataarray: xr.DataArray,
+    climatology: xr.Dataset | xr.DataArray,
+    time_dim: str | None = None,
+    quantile_dim: str | None = None,
+    climatology_how_tag: str = "",
+    how_label: str | None = None,
+) -> xr.DataArray:
+    """Categorise data by the climatological quantiles it falls between.
+
+    See :func:`quantile_categories` for a description of the parameters.
+    """
+    var_name = dataarray.name
+    climatology_da = _climatology_dataarray(climatology, var_name, climatology_how_tag)
+
+    if quantile_dim is None:
+        quantile_dim = next((dim for dim in ["quantile", "percentile"] if dim in climatology_da.dims), None)
+    if quantile_dim not in climatology_da.dims:
+        raise ValueError(
+            "Could not find the quantile dimension in the climatology, please identify it with `quantile_dim`. "
+            f"Climatology dimensions: {climatology_da.dims}"
+        )
+
+    # The climatology frequency is deduced from the climatology, as for anomalies
+    clim_freq = next(
+        (freq for freq in _tools.VALID_CLIMATOLOGY_FREQUENCIES if freq in climatology_da.dims and freq != quantile_dim),
+        None,
+    )
+    extra_dims = set(climatology_da.dims) - set(dataarray.dims) - {quantile_dim, clim_freq}
+    if extra_dims:
+        raise ValueError(
+            f"The climatology has dimensions which are not in the dataarray: {sorted(map(str, extra_dims))}. "
+            f"Climatologies grouped by time must be grouped by one of: {_tools.VALID_CLIMATOLOGY_FREQUENCIES}"
+        )
+
+    if clim_freq is None:
+        # Keep every point of the data, points without quantiles are categorised as missing
+        _, climatology_da = xr.align(dataarray, climatology_da, join="left", copy=False)
+    else:
+        # The quantiles of each value are compared in one chunk
+        climatology_da = _climatology_of_time_steps(
+            dataarray, climatology_da, clim_freq, str(time_dim), chunks={quantile_dim: -1}
+        )
+
+    at_or_above = dataarray >= climatology_da
+    categories = at_or_above.sum(quantile_dim).where(dataarray.notnull() & climatology_da.notnull().all(quantile_dim))
+
+    if how_label is not None:
+        var_name = f"{var_name}_{how_label}"
+    # Categories have no units, and are no longer the quantity described by the standard_name
+    update_attrs = {k: v for k, v in dataarray.attrs.items() if k not in ["units", "standard_name"]}
+    if "long_name" in update_attrs:
+        update_attrs["long_name"] += " quantile category"
+    categories = categories.rename(var_name)
+    categories.attrs = update_attrs
+    return categories

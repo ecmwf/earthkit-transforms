@@ -4,7 +4,8 @@ Temporal computations
 The :doc:`../autodocs/earthkit.transforms.temporal` module includes methods
 for transforming data with respect to the temporal coordinate(s).
 This includes aggregating the data in time dimension to a single value,
-daily values, or monthly values and calculating rates from accumulated data.
+daily values, or monthly values, calculating rates from accumulated data and ranking
+the data in time.
 
 Specifying the time dimension
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -85,6 +86,23 @@ in the API reference guide: :doc:`../autodocs/earthkit.transforms.temporal`:
 - `temporal.monthly_std`
 
 
+**Weighted means**
+
+Means over time steps of unequal length, such as an annual mean of monthly means, should weight
+each time step by its length. The `weights` parameter of `temporal.reduce` and
+`temporal.rolling_reduce` takes an array of weights along the time dimension, or
+`"days_in_month"` to weight each time step by the number of days in its calendar month::
+
+    # Annual means of monthly means, each month weighted by its number of days
+    temporal.reduce(monthly_means, frequency="YS", weights="days_in_month")
+
+    # Rolling 3-month means of monthly means
+    temporal.rolling_reduce(monthly_means, window_length=3, weights="days_in_month")
+
+Missing values do not contribute to a weighted mean, and neither do their weights. Weights are
+only supported for means.
+
+
 Rate calculations
 ^^^^^^^^^^^^^^^^^
 
@@ -116,6 +134,33 @@ The options are:
       :no-index:
 
 
+Ranks and records
+^^^^^^^^^^^^^^^^^
+
+`temporal.rank` ranks each time step among all the time steps of a data object, at each grid
+point if the data is gridded. Rank 1 is the highest value, or the lowest with `ascending=True`,
+so a record is a time step with rank 1::
+
+    # The rank of each year, from the warmest
+    ranks = temporal.rank(annual_means)
+    warmest_years = ranks == 1
+
+Use the `frequency` parameter to rank each time step among those of the same calendar period
+only, for example each month among the same months of all years::
+
+    temporal.rank(monthly_means, frequency="month")
+
+Equal values share a rank, and the ranks after them are skipped: the values 3, 5, 5, 1 have the
+ranks 3, 1, 1, 4. With the `tolerance` parameter, values that differ by less than the tolerance
+are tied as well, because a value then only counts as higher than another if it is higher by at
+least the tolerance. Missing values have no rank.
+
+.. dropdown:: Show API documentation for ``rank``
+
+   .. autofunction:: earthkit.transforms.temporal.rank
+      :no-index:
+
+
 .. _temporal-spectral-analysis:
 
 Spectral analysis (FFT)
@@ -128,7 +173,7 @@ introduction to the FFT support in **earthkit-transforms** and the full list of 
 with the other temporal methods, the time dimension is automatically detected from the metadata
 of the data object and can be overridden with the `time_dim` parameter. The general behaviours
 described on that page — native-backend execution, laziness under dask, precision preservation,
-the moving of the transformed dimension to the **end** of the result, the passing through of
+the transformed dimension keeping its position in the result, the passing through of
 ``Dataset`` variables that lack the time dimension, the propagation of ``NaN`` across the
 transformed axis, and the single-chunk requirement for the time dimension under dask — all apply
 here too.
@@ -190,6 +235,11 @@ helpers take a bare `sample_spacing` with no coordinate to infer units from, so 
 For transforms along a dimension other than time — a spatial FFT along longitude, say — or for
 the n-dimensional transforms, use the generic :doc:`fourier` module, which names the dimension
 explicitly instead of detecting it.
+
+**Low-pass filtering**
+
+`temporal.lowpass` removes the variations faster than a cut-off frequency along the time dimension,
+for example to smooth a daily climatology — see :ref:`fourier-lowpass` on the :doc:`fourier` page.
 
 **Getting physical amplitudes and avoiding leakage**
 

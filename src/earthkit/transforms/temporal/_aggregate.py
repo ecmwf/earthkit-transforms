@@ -111,8 +111,11 @@ def reduce(
         In the case of duplicate names, method selection is first in the order: xarray, earthkit, numpy.
         Otherwise it can be any function which can be called in the form `f(x, axis=axis, **kwargs)`
         to return the result of reducing an array over an integer valued axis
-    weights : str
-        Choose a recognised method to apply weighting. Currently available methods are; 'latitude'
+    weights : str or xarray.DataArray
+        Choose a recognised method to apply weighting, or provide an array of weights.
+        Currently available methods are; 'latitude' and 'days_in_month', which weights each
+        time step by the number of days in its calendar month.
+        If `frequency` is provided, weights are only supported for `how="mean"`.
     how_label : str
         Label to append to the name of the variable in the reduced object, default is _{how}
     how_dropna : str
@@ -129,6 +132,10 @@ def reduce(
     """
     if "frequency" in kwargs:
         return resample(dataarray, *_args, time_dim=time_dim, **kwargs)
+
+    weights = kwargs.get("weights")
+    if isinstance(weights, str) and weights == "days_in_month":
+        kwargs["weights"] = _tools.standard_weights(dataarray, weights, time_dim=time_dim)
 
     reduce_dims = _tools.ensure_list(kwargs.get("dim", []))
     if time_dim is not None and time_dim not in reduce_dims:
@@ -1345,6 +1352,10 @@ def rolling_reduce(
     how_dropna : str
         Determine if dimension is removed from the output when we have at least one NaN or
         all NaN. **how_dropna** can be 'None', 'any' or 'all'. Default is 'any'.
+    weights : str or xarray.DataArray
+        Weights for a weighted mean over each window, either a recognised method ('latitude' or
+        'days_in_month', which weights each time step by the number of days in its calendar month)
+        or an array of weights. Only valid with `how_reduce='mean'`.
     windows : dict[str, int]
         Any other windows to apply to other dimensions in the dataset/dataarray
     **kwargs :
@@ -1358,4 +1369,6 @@ def rolling_reduce(
     """
     if window_length is not None:
         kwargs.update({str(time_dim): window_length})
+    if isinstance(kwargs.get("weights"), str):
+        kwargs["weights"] = _tools.standard_weights(dataarray, kwargs["weights"], time_dim=time_dim)
     return _rolling_reduce(dataarray, **kwargs)
