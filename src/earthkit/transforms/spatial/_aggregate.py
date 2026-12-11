@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import functools
 import inspect
+import math
 import typing as T
 from copy import deepcopy
 
+import numpy as np
 import pandas as pd
 import xarray as xr
 from earthkit.utils.decorators import format_handler
@@ -30,6 +32,7 @@ from earthkit.transforms._tools import (
     get_spatial_info,
     standard_weights,
 )
+from earthkit.transforms.spatial._tools import _is_geographic, _longitude_shifts
 
 if T.TYPE_CHECKING:
     import geopandas as gpd
@@ -55,6 +58,64 @@ def _transform_from_latlon(lat, lon):
     scale = Affine.scale(lon[1] - lon[0], lat[1] - lat[0])
 
     return trans * scale
+
+
+def _shapes_with_longitude_copies(
+    shape_list: T.List,
+    coords: xr.core.coordinates.Coordinates,
+    lat_key: str,
+    lon_key: str,
+    edge: float = 0.0,
+) -> T.List:
+    """Return the geometries, with copies moved by multiples of 360 degrees that overlap the grid.
+
+    Geometries and grids can use different longitude conventions, e.g. -180 to 180 for country
+    shapes and 0 to 360 for GRIB from MARS and the CDS. A geometry covers the same places as its
+    copies moved by 360 degrees, so each geometry is given the copies that overlap the longitudes of
+    the grid. Parts of a geometry or of a copy that are outside the grid are not in the mask anyway,
+    so a geometry that crosses the wrap-around point of the grid is covered by two of them, and a
+    grid that holds a meridian twice, e.g. both 0 and 360, has both copies of it masked.
+
+    Nothing is added for grids whose coordinates are not geographic longitude and latitude, as
+    projected coordinates do not repeat every 360 units.
+
+    Parameters
+    ----------
+    shape_list : list
+        Geometries, with longitudes in degrees
+    coords : xarray.coords
+        Coordinates of the data to be masked
+    lat_key : str
+        Name of the latitude coordinate
+    lon_key : str
+        Name of the longitude coordinate
+    edge : float, optional
+        Distance in degrees by which the grid extends beyond its outermost longitudes, e.g. half a
+        grid step for the cells of a regular grid. Default is 0, for grid points.
+
+    Returns
+    -------
+    list
+        The geometries, each followed by its copies that overlap the grid, if any.
+
+    """
+    if not _is_geographic(coords, lat_key, lon_key):
+        return list(shape_list)
+
+    from shapely.affinity import translate
+
+    longitudes = np.asarray(coords[lon_key].values, dtype=float)
+    grid_west, grid_east = np.nanmin(longitudes) - edge, np.nanmax(longitudes) + edge
+    out = []
+    for shape in shape_list:
+        out.append(shape)
+        if shape is None or shape.is_empty:
+            continue
+        west, _, east, _ = shape.bounds
+        out.extend(
+            translate(shape, xoff=shift) for shift in _longitude_shifts(west, east, grid_west, grid_east) if shift
+        )
+    return out
 
 
 def rasterize(
@@ -92,6 +153,9 @@ def rasterize(
     """
     from rasterio import features
 
+    longitudes = coords[lon_key].values
+    half_step = abs(float(longitudes[1] - longitudes[0])) / 2 if longitudes.size > 1 else 0.0
+    shape_list = _shapes_with_longitude_copies(shape_list, coords, lat_key, lon_key, edge=half_step)
     transform = _transform_from_latlon(coords[lat_key], coords[lon_key])
     out_shape = (len(coords[lat_key]), len(coords[lon_key]))
     raster = features.rasterize(shape_list, out_shape=out_shape, transform=transform, **kwargs)
@@ -152,6 +216,8 @@ def mask_contains_points(
             coords[lon_key].data,
             coords[lat_key].data,
         )
+
+    shape_list = _shapes_with_longitude_copies(shape_list, coords, lat_key, lon_key)
 
     # get spatial dims and create output array:
     spatial_dims = list(dict.fromkeys(lat_dims + lon_dims))
@@ -321,10 +387,13 @@ def _area_to_geodataframe(area: dict) -> gpd.GeoDataFrame:
     if missing:
         raise ValueError(f"area dictionary is missing required keys: {missing}")
 
-    if area["west"] > area["east"]:
-        raise ValueError("Areas that cross the anti-meridian (where 'west' > 'east') are not currently supported.")
-
-    polygon = box(area["west"], area["south"], area["east"], area["north"])
+    west, east = area["west"], area["east"]
+    if west > east:
+        # The area extends eastward from west around to east, e.g. across the anti-meridian from 170 to
+        # -170. Describe it continuously, from 170 to 190, by moving east by as many whole turns as it
+        # takes; the masks then cover it in whichever longitude convention the data uses
+        east += 360 * math.ceil((west - east) / 360)
+    polygon = box(west, area["south"], east, area["north"])
     return gpd.GeoDataFrame(geometry=[polygon])
 
 
@@ -338,9 +407,8 @@ def area_to_geodataframe_decorator(func):
 
     Raises ``ValueError`` if both ``area`` and ``geodataframe`` are provided.
 
-    .. note::
-       Areas that cross the anti-meridian (where ``west > east``) are not
-       currently supported.
+    Areas in any longitude convention are accepted, and an area that crosses
+    the anti-meridian is given with ``west > east``.
     """
 
     @functools.wraps(func)
@@ -431,8 +499,8 @@ def mask(
     area : dict, optional
         Dictionary with keys ``"north"``, ``"south"``, ``"east"``, ``"west"``
         defining a bounding box. Converted to a single-polygon GeoDataFrame
-        internally. Areas that cross the anti-meridian (``west > east``) are
-        not currently supported.
+        internally. Any longitude convention can be used, and an area that
+        crosses the anti-meridian is given with ``west > east``.
     mask_dim :
         dimension that will be created to accommodate the masked arrays, default is the index
         of the geodataframe
@@ -518,8 +586,8 @@ def reduce(
     area : dict, optional
         Dictionary with keys ``"north"``, ``"south"``, ``"east"``, ``"west"``
         defining a bounding box. Converted to a single-polygon GeoDataFrame
-        internally. Areas that cross the anti-meridian (``west > east``) are
-        not currently supported.
+        internally. Any longitude convention can be used, and an area that
+        crosses the anti-meridian is given with ``west > east``.
     mask_arrays :
         precomputed mask array[s], if provided this will be used instead of creating a new mask.
         They must be on the same spatial grid as the dataarray.
