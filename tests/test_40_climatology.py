@@ -516,6 +516,103 @@ def test_anomaly_relative_near_zero_for_constant_per_month():
     np.testing.assert_allclose(anom_rel.values, 0.0, atol=1e-10)
 
 
+# --- anomaly: lazily loaded data and climatologies (local) -----------------
+
+
+@pytest.mark.parametrize("relative", (False, True))
+@pytest.mark.parametrize("frequency", (None, "month"))
+def test_anomaly_lazy_climatology(relative, frequency):
+    """A lazily loaded climatology, chunked by group as climatology.quantiles returns it, gives the eager anomaly."""
+    da = _make_daily_clim_da().chunk(time=365)
+    clim = climatology.daily_mean(da).compute()
+    result = climatology.anomaly(da, clim.chunk(dayofyear=1), relative=relative, frequency=frequency)
+    if frequency is None:
+        assert result.chunksizes["time"] == da.chunksizes["time"]
+    xr.testing.assert_allclose(
+        result.compute(),
+        climatology.anomaly(da.compute(), clim, relative=relative, frequency=frequency),
+        rtol=1e-12,
+    )
+
+
+def test_anomaly_lazy_data_eager_climatology():
+    """Lazily loaded data gives a lazy anomaly with the time chunks of the data."""
+    da = (_make_daily_clim_da() + xr.DataArray(np.zeros(500), dims=["x"])).chunk(time=365)
+    clim = climatology.monthly_mean(da).compute()
+    result = climatology.anomaly(da, clim)
+    assert result.chunksizes["time"] == da.chunksizes["time"]
+    xr.testing.assert_identical(result.compute(), climatology.anomaly(da.compute(), clim))
+
+
+def test_anomaly_lazy_climatology_loaded_once():
+    """A lazily loaded climatology is loaded once, however many chunks the data has."""
+
+    class Source:  # an array on disk, counting how often it is loaded
+        shape, ndim, dtype, loads = (12, 5), 2, np.dtype(float), 0
+
+        def __getitem__(self, key):
+            Source.loads += 1
+            return np.zeros(self.shape)[key]
+
+    time = pd.date_range("2001-01-01", periods=730, freq="D")
+    da = xr.DataArray(dask.array.ones((730, 5), chunks=(73, 5)), dims=["time", "x"], coords={"time": time})
+    clim = xr.DataArray(
+        dask.array.from_array(Source(), chunks=-1), dims=["month", "x"], coords={"month": np.arange(1, 13)}
+    )
+    result = climatology.anomaly(da.rename("var"), clim.rename("var"))
+    Source.loads = 0
+    np.testing.assert_array_equal(result.values, 1)
+    assert Source.loads == 1
+
+
+def test_anomaly_lazy_climatology_of_part_of_the_grid():
+    """Points the climatology does not cover have missing anomalies, as for eager data."""
+    time = pd.date_range("2000-01-01", periods=24, freq="MS")
+    da = xr.DataArray(np.ones((24, 6)), dims=["time", "x"], coords={"time": time, "x": np.arange(6)}, name="var").chunk(
+        x=3
+    )
+    clim = xr.DataArray(
+        np.zeros((12, 3)), dims=["month", "x"], coords={"month": np.arange(1, 13), "x": [0, 2, 4]}, name="var"
+    )
+    result = climatology.anomaly(da, clim.chunk(month=1))
+    expected = climatology.anomaly(da.compute(), clim)
+    np.testing.assert_array_equal(result.values, expected.values)
+    np.testing.assert_array_equal(expected.isel(time=0).values, [1, np.nan, 1, np.nan, 1, np.nan])
+
+
+@pytest.mark.parametrize("lazy", (False, True))
+def test_anomaly_time_coordinate_not_a_dimension(lazy):
+    """Time steps along another dimension are compared with the climatology of their time coordinate."""
+    time = pd.date_range("2000-01-31", periods=3, freq="D")  # 31 January, 1 and 2 February
+    da = xr.DataArray([1.0, 1.0, 1.0], dims=["obs"], coords={"valid_time": ("obs", time)}, name="var")
+    clim = xr.DataArray([1.0, -1.0], dims=["month"], coords={"month": [1, 2]}, name="var")
+    if lazy:
+        clim = clim.chunk(month=1)
+    result = climatology.anomaly(da, clim, time_dim="valid_time")
+    np.testing.assert_array_equal(result.values, [0, 2, 2])
+
+
+def test_anomaly_missing_groups():
+    """Time steps whose group is missing from the climatology have missing anomalies."""
+    time = pd.date_range("2000-01-30", periods=4, freq="D")  # 30 and 31 January, 1 and 2 February
+    da = xr.DataArray([1.0, 2.0, 3.0, 4.0], dims=["time"], coords={"time": time}, name="var")
+    clim = xr.DataArray([1.0], dims=["month"], coords={"month": [1]}, name="var")
+    np.testing.assert_array_equal(climatology.anomaly(da, clim).values, [0, 1, np.nan, np.nan])
+
+
+def test_anomaly_scalar_coordinates():
+    """Scalar coordinates stay scalar rather than being repeated along the time dimension."""
+    da = _make_monthly_clim_da().assign_coords(latitude=51.5)
+    result = climatology.anomaly(da, climatology.monthly_mean(da))
+    assert result["latitude"].dims == ()
+
+
+def test_anomaly_bin_widths_with_grouped_climatology_raises():
+    da = _make_monthly_clim_da()
+    with pytest.raises(ValueError, match="bin_widths"):
+        climatology.anomaly(da, climatology.monthly_mean(da), bin_widths=2)
+
+
 # --- auto_anomaly: varied climatology_frequency / frequency (local) --------
 
 
@@ -887,10 +984,17 @@ def test_calendarday_climatology_interpolates_the_leap_day(end):
     np.testing.assert_allclose(result.sel(calendarday=[59, 60, 61]).values, [228, (228 + 301) / 2, 301])
 
 
-def test_anomaly_from_a_calendarday_climatology_compares_the_same_dates():
+@pytest.mark.parametrize("lazy", [False, True])
+def test_anomaly_from_a_calendarday_climatology_compares_the_same_dates(lazy):
     da = _make_calendar_date_da()
-    result = climatology.anomaly(da, climatology.daily_mean(da, frequency="calendarday"))
+    clim = climatology.daily_mean(da, frequency="calendarday")
+    if lazy:
+        da = da.chunk(time=365)
+        clim = clim.chunk(calendarday=1)
+    result = climatology.anomaly(da, clim)
     assert result.sizes["time"] == da.sizes["time"]
+    if lazy:
+        assert result.chunksizes["time"] == da.chunksizes["time"]
     np.testing.assert_allclose(result.values, 0)
 
 
