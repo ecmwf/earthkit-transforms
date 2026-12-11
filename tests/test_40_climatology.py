@@ -1,13 +1,19 @@
+import itertools
+
+import dask
+import dask.array
 import numpy as np
 import pandas as pd
 import pytest
 
 # from earthkit.data.core.temporary import temp_directory
 import xarray as xr
+from dask.diagnostics import CacheProfiler
+from dask.sizeof import sizeof
 
 from earthkit import data as ek_data
 from earthkit.transforms import climatology
-from earthkit.transforms._tools import earthkit_remote_test_data_file
+from earthkit.transforms._tools import calendar_day, earthkit_remote_test_data_file, groupby_time
 
 # Use caching for speedy repeats
 ek_data.settings.set("cache-policy", "user")
@@ -745,6 +751,69 @@ def test_quantile_categories_local_lazy(lazy_climatology):
     xr.testing.assert_identical(result.compute(), climatology.quantile_categories(da.compute(), clim.compute()))
 
 
+def test_quantile_categories_local_lazy_climatology_only():
+    """Data in memory is categorised by a lazily loaded climatology, with the same chunks throughout."""
+    da = _make_daily_clim_da()
+    clim = climatology.quantiles(da, [0.1, 0.9], frequency="month").compute()
+    with dask.config.set({"array.chunk-size": "1kiB"}):  # the data is larger than a chunk
+        result = climatology.quantile_categories(da, clim.chunk(month=1))
+    assert result.chunksizes["time"]
+    xr.testing.assert_identical(result.compute(), climatology.quantile_categories(da, clim))
+
+
+def test_quantile_categories_local_lazy_memory():
+    """Lazily loaded data is categorised a few chunks at a time, without holding its whole climatology."""
+    time = pd.date_range("2001-01-01", periods=1460, freq="D")
+    da = xr.DataArray(dask.array.zeros((1460, 50), chunks=(10, 50)), dims=["time", "x"], coords={"time": time})
+    clim = xr.DataArray(
+        np.ones((1, 12, 50)), dims=["quantile", "month", "x"], coords={"quantile": [0.5], "month": np.arange(1, 13)}
+    )
+    result = climatology.quantile_categories(da.rename("var"), clim.rename("var").chunk(month=1)).sum()
+    with CacheProfiler(metric=sizeof) as profiler:
+        result.compute(scheduler="sync")
+    held = [(r.cache_time, r.metric) for r in profiler.results] + [(r.free_time, -r.metric) for r in profiler.results]
+    peak = max(itertools.accumulate(size for _, size in sorted(held)))
+    assert peak < da.nbytes / 4
+
+
+@pytest.mark.parametrize("lazy_data, lazy_climatology", ((True, False), (False, True), (True, True)))
+def test_quantile_categories_local_lazy_forecast_times(lazy_data, lazy_climatology):
+    """Forecasts are categorised lazily by the groups of their two-dimensional valid times."""
+    init = pd.date_range("2000-01-01", periods=4, freq="MS").values
+    valid_time = init[:, None] + np.array([0, 20, 40], "timedelta64[D]")
+    da = xr.DataArray(
+        np.zeros((4, 3)), dims=["init", "step"], coords={"valid_time": (["init", "step"], valid_time)}, name="var"
+    )
+    months = np.arange(1, 13)
+    clim = xr.DataArray(
+        [np.where(months % 2, 1.0, -1.0)], dims=["quantile", "month"], coords={"quantile": [0.5], "month": months}
+    ).rename("var")
+    result = climatology.quantile_categories(
+        da.chunk(init=2) if lazy_data else da, clim.chunk(month=1) if lazy_climatology else clim, time_dim="valid_time"
+    )
+    assert result.chunks is not None
+    # The data is below the median of odd months and above that of even months
+    np.testing.assert_array_equal(result.values, da["valid_time"].dt.month % 2 == 0)
+
+
+@pytest.mark.parametrize("lazy_data, lazy_climatology", ((True, False), (False, True), (True, True)))
+def test_quantile_categories_local_lazy_lead_time_climatology(lazy_data, lazy_climatology):
+    """A forecast is categorised lazily by the quantiles of each of its lead times."""
+    time = pd.date_range("2000-01-31", periods=3, freq="D")  # 31 January, 1 and 2 February
+    da = xr.DataArray([0.0, 0.0, 0.0], dims=["step"], coords={"valid_time": ("step", time)}, name="var")
+    clim = xr.DataArray(
+        [[[1.0, -1.0, -1.0], [1.0, 1.0, -1.0]]],
+        dims=["quantile", "month", "step"],
+        coords={"quantile": [0.5], "month": [1, 2]},
+        name="var",
+    )
+    result = climatology.quantile_categories(
+        da.chunk(step=2) if lazy_data else da, clim.chunk(month=1) if lazy_climatology else clim, time_dim="valid_time"
+    )
+    assert result.chunks is not None
+    np.testing.assert_array_equal(result.values, [0, 0, 1])
+
+
 def test_quantile_categories_local_missing_groups():
     """Time steps whose group is missing from the climatology are categorised as missing."""
     time = pd.date_range("2000-01-30", periods=4, freq="D")  # 30 and 31 January, 1 and 2 February
@@ -820,3 +889,94 @@ def test_quantile_categories_local_ungrouped_climatology_raises():
     da = _make_monthly_clim_da()
     with pytest.raises(ValueError, match="year"):
         climatology.quantile_categories(da, climatology.quantiles(da, [0.5]))
+
+
+# --- climatologies by calendar date (local) ---------------------------------
+
+
+def _make_calendar_date_da(start="2017", end="2024"):
+    """Daily data worth 100 * month + day on every date; 2020 and 2024 are leap years."""
+    time = pd.date_range(f"{start}-01-01", f"{end}-12-31", freq="D")
+    return xr.DataArray(100.0 * time.month + time.day, dims="time", coords={"time": time}, name="var")
+
+
+def test_calendarday_climatology_groups_days_by_calendar_date():
+    da = _make_calendar_date_da()
+    result = climatology.daily_mean(da, frequency="calendarday")
+    assert result.sizes["calendarday"] == 366
+    # 29 February, 1 March and 31 December
+    np.testing.assert_allclose(result.sel(calendarday=[60, 61, 366]).values, [229, 301, 1231])
+    # The day of the year mixes 1 March, in the two leap years, with 2 March
+    np.testing.assert_allclose(climatology.daily_mean(da).sel(dayofyear=61).values, 301.75)
+
+
+@pytest.mark.parametrize("bin_widths", [None, 1])
+def test_calendarday_grouping_skips_missing_timestamps(bin_widths):
+    time = pd.to_datetime(["2019-03-01", None, "2020-03-01"])
+    da = xr.DataArray([1.0, 100.0, 3.0], dims="time", coords={"time": time})
+    np.testing.assert_allclose(calendar_day(da.time), [61, np.nan, 61], equal_nan=True)
+    result = groupby_time(da, frequency="calendarday", bin_widths=bin_widths).mean()
+    if bin_widths:
+        assert result.calendarday_bins.values[60] == pd.Interval(60, 61)
+        result = result.dropna("calendarday_bins")
+    else:
+        np.testing.assert_array_equal(result.calendarday, [61])
+    np.testing.assert_allclose(result.values, [2])
+
+
+def test_calendarday_climatology_skips_missing_timestamps():
+    time = pd.to_datetime(["2019-03-01", None, "2020-03-01"])
+    da = xr.DataArray([1.0, 100.0, 3.0], dims="time", coords={"time": time})
+    result = climatology.daily_mean(da, frequency="calendarday")
+    np.testing.assert_allclose(result.sel(calendarday=61), 2)
+    missing = xr.DataArray(pd.to_datetime([None]), dims="time")
+    assert np.isnan(calendar_day(missing).values).all()
+
+
+def test_calendarday_rejects_360_day_calendar():
+    cftime = pytest.importorskip("cftime")
+    time = [cftime.Datetime360Day(2000, 2, 30), cftime.Datetime360Day(2000, 3, 1)]
+    da = xr.DataArray([1.0, 2.0], dims="time", coords={"time": time}, name="var")
+    with pytest.raises(ValueError, match="360_day"):
+        climatology.daily_mean(da, frequency="calendarday")
+    with pytest.raises(ValueError, match="360_day"):
+        groupby_time(da, frequency="calendarday", bin_widths=1)
+    reference = xr.DataArray([1.0], dims="calendarday", coords={"calendarday": [61]}, name="var")
+    with pytest.raises(ValueError, match="360_day"):
+        climatology.anomaly(da, reference)
+
+
+@pytest.mark.parametrize("calendar", ["noleap", "all_leap"])
+def test_calendarday_supports_other_cf_calendars(calendar):
+    cftime = pytest.importorskip("cftime")
+    date_type = cftime.DatetimeNoLeap if calendar == "noleap" else cftime.DatetimeAllLeap
+    time = [date_type(2000, 2, 28), date_type(2000, 3, 1), date_type(2000, 3, 2)]
+    da = xr.DataArray(range(3), dims="time", coords={"time": time})
+    np.testing.assert_array_equal(calendar_day(da.time), [59, 61, 62])
+
+
+@pytest.mark.parametrize("end", ["2024", "2019"], ids=["with leap years", "without leap years"])
+def test_calendarday_climatology_interpolates_the_leap_day(end):
+    da = _make_calendar_date_da(end=end)
+    result = climatology.daily_mean(da, frequency="calendarday", leap_day="interpolate")
+    assert result.sizes["calendarday"] == 366
+    np.testing.assert_allclose(result.sel(calendarday=[59, 60, 61]).values, [228, (228 + 301) / 2, 301])
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_anomaly_from_a_calendarday_climatology_compares_the_same_dates(lazy):
+    da = _make_calendar_date_da()
+    clim = climatology.daily_mean(da, frequency="calendarday")
+    if lazy:
+        da = da.chunk(time=365)
+        clim = clim.chunk(calendarday=1)
+    result = climatology.anomaly(da, clim)
+    assert result.sizes["time"] == da.sizes["time"]
+    if lazy:
+        assert result.chunksizes["time"] == da.chunksizes["time"]
+    np.testing.assert_allclose(result.values, 0)
+
+
+def test_leap_day_is_only_accepted_for_a_calendarday_climatology():
+    with pytest.raises(ValueError, match="calendarday"):
+        climatology.daily_mean(_make_calendar_date_da(), leap_day="interpolate")

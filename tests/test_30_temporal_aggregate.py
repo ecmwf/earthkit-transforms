@@ -401,3 +401,57 @@ def test_rolling_reduce_local():
     assert isinstance(result, xr.DataArray)
     assert result.dims == ("time",)
     assert len(result) == len(da)
+
+
+# --- weighted temporal means (local) -----------------------------------------
+
+
+def _make_february_da():
+    """Two years of monthly data, 10 in February and 0 in every other month; 2024 is a leap year."""
+    time = pd.date_range("2023-01-01", periods=24, freq="MS")
+    return xr.DataArray(np.where(time.month == 2, 10.0, 0.0), dims="time", coords={"time": time}, name="t2m")
+
+
+def test_annual_mean_weighted_by_days_in_month():
+    result = temporal.reduce(_make_february_da(), frequency="YS", weights="days_in_month")
+    assert result.name == "t2m"
+    np.testing.assert_allclose(result.values, [10 * 28 / 365, 10 * 29 / 366])
+
+
+def test_mean_of_whole_series_weighted_by_days_in_month():
+    result = temporal.mean(_make_february_da(), weights="days_in_month")
+    np.testing.assert_allclose(result.values, 10 * (28 + 29) / (365 + 366))
+
+
+def test_mean_of_whole_series_weighted_by_an_array():
+    da = _make_february_da()
+    weights = xr.where(da.time.dt.year == 2023, 1.0, 0.0)
+    np.testing.assert_allclose(temporal.mean(da, weights=weights).values, 10 / 12)
+
+
+def test_rolling_mean_weighted_by_days_in_month():
+    result = temporal.rolling_reduce(_make_february_da(), window_length=3, weights="days_in_month")
+    assert result.name == "t2m"
+    assert result.isnull().values[:2].all()
+    np.testing.assert_allclose(result.sel(time="2023-03").values, 10 * 28 / (31 + 28 + 31))
+    np.testing.assert_allclose(result.sel(time="2024-02").values, 10 * 29 / (31 + 31 + 29))
+
+
+def test_weighted_means_leave_out_the_weights_of_missing_values():
+    da = _make_february_da()
+    da[0] = np.nan  # January 2023
+    weights = xr.DataArray(da.time.dt.days_in_month.values, dims="time", coords={"time": da.time})
+
+    annual = temporal.reduce(da, frequency="YS", weights=weights)
+    np.testing.assert_allclose(annual.values, [10 * 28 / (365 - 31), 10 * 29 / 366])
+
+    rolling = temporal.rolling_reduce(da, window_length=3, weights=weights, min_periods=2)
+    np.testing.assert_allclose(rolling.sel(time="2023-03").values, 10 * 28 / (28 + 31))
+
+
+def test_weights_are_only_supported_for_means():
+    da = _make_february_da()
+    with pytest.raises(NotImplementedError):
+        temporal.reduce(da, frequency="YS", how="max", weights="days_in_month")
+    with pytest.raises(NotImplementedError):
+        temporal.rolling_reduce(da, window_length=3, how_reduce="max", weights="days_in_month")
