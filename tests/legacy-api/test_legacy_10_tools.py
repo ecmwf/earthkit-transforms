@@ -69,7 +69,7 @@ def test_time_dim_decorator_not_found_error():
     dataarray = xr.DataArray([1, 2, 3], dims=["dummy"], coords={"dummy": [1, 2, 3]})
 
     # Check error raised when cannot find time dimension
-    with pytest.raises(KeyError):
+    with pytest.raises(ValueError, match="time_dim"):
         time_dim_decorator(dummy_func)(dataarray, time_shift={"days": 1})
 
 

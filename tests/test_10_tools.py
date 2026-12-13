@@ -10,6 +10,7 @@ except ImportError:
 import pandas as pd
 import xarray as xr
 
+from earthkit.transforms import temporal
 from earthkit.transforms._tools import (
     _is_evenly_spaced,
     ensure_list,
@@ -76,8 +77,49 @@ def test_time_dim_decorator_not_found_error():
     dataarray = xr.DataArray([1, 2, 3], dims=["dummy"], coords={"dummy": [1, 2, 3]})
 
     # Check error raised when cannot find time dimension
-    with pytest.raises(KeyError):
+    with pytest.raises(ValueError, match="time_dim"):
         time_dim_decorator(dummy_func)(dataarray, time_shift={"days": 1})
+
+
+def test_time_dim_decorator_missing_time_dim_with_t_variable():
+    step = pd.timedelta_range("0h", "48h", freq="3h")
+    ds = xr.Dataset(
+        {v: (("step", "latitude"), np.ones((step.size, 2))) for v in ("t", "u")},
+        coords={"step": step, "latitude": [0.0, 10.0]},
+    )
+
+    with pytest.raises(ValueError, match=r"\('step', 'latitude'\).*time_dim"):
+        time_dim_decorator(dummy_func)(ds)
+
+    with pytest.raises(ValueError, match=r"\('step', 'latitude'\).*time_dim"):
+        temporal.daily_mean(ds)
+
+    with pytest.raises(ValueError, match=r"\('step', 'latitude'\).*time_dim"):
+        temporal.daily_mean(ds[["u"]])
+
+    with pytest.raises(ValueError, match=r"\('step', 'latitude'\).*time_dim"):
+        temporal.daily_mean(ds["u"])
+
+
+def test_standard_weights_days_in_month_missing_time_dim():
+    step = pd.timedelta_range("0h", "48h", freq="3h")
+    ds = xr.Dataset(
+        {v: (("step", "latitude"), np.ones((step.size, 2))) for v in ("t", "u")},
+        coords={"step": step, "latitude": [0.0, 10.0]},
+    )
+
+    with pytest.raises(ValueError, match=r"\('step', 'latitude'\).*time_dim"):
+        standard_weights(ds, "days_in_month")
+
+
+def test_time_dim_decorator_non_xarray_passthrough():
+    class NonXarrayWithDims:
+        dims = ()
+
+    for obj in (object(), NonXarrayWithDims()):
+        result_obj, result_time_dim = time_dim_decorator(dummy_func)(obj)
+        assert result_obj is obj
+        assert result_time_dim is None
 
 
 # Test case for the decorator when time_shift is provided and remove_partial_periods=True

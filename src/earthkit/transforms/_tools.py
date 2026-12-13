@@ -89,6 +89,16 @@ def normalize_dims(dims: str | list[str] | None) -> list[str]:
     return list(dims)
 
 
+def _get_time_dim(dataarray: xr.Dataset | xr.DataArray) -> str:
+    try:
+        return get_dim_key(dataarray, "t", raise_error=True)
+    except ValueError as err:
+        raise ValueError(
+            f"Unable to find a time dimension in data with dims {tuple(dataarray.dims)}; "
+            "please specify it with 'time_dim'."
+        ) from err
+
+
 def time_dim_decorator(func):
     @functools.wraps(func)
     def wrapper(
@@ -100,11 +110,9 @@ def time_dim_decorator(func):
         **kwargs,
     ):
         if time_dim is None:
-            try:
-                time_dim = get_dim_key(dataarray, "t")
-            except Exception:
-                # Not able to find time dimension in object so let fail its own way
-                func(dataarray, *args, **kwargs)
+            if not isinstance(dataarray, (xr.Dataset, xr.DataArray)):
+                return func(dataarray, *args, **kwargs)
+            time_dim = _get_time_dim(dataarray)
 
         # Timedelta interpretation of time_shift takes precedence over coordinate lookup
         if isinstance(time_shift, str):
@@ -364,7 +372,7 @@ def standard_weights(dataarray: xr.DataArray, weights: str, **kwargs):
 
     """
     if weights == "days_in_month":
-        time_dim = kwargs.get("time_dim") or get_dim_key(dataarray, "t")
+        time_dim = kwargs.get("time_dim") or _get_time_dim(dataarray)
         return dataarray[time_dim].dt.days_in_month
 
     if weights in ["latitude", "lat"]:
