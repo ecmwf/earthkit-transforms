@@ -1188,7 +1188,7 @@ def quantile_categories(
         return _quantile_categories_dataarray(dataarray, climatology, **_kwargs)
 
 
-@_tools.time_dim_decorator
+@_tools.time_dim_decorator(require_time_dim=False)
 def _quantile_categories_dataarray(
     dataarray: xr.DataArray,
     climatology: xr.Dataset | xr.DataArray,
@@ -1228,6 +1228,8 @@ def _quantile_categories_dataarray(
         # Keep every point of the data, points without quantiles are categorised as missing
         _, climatology_da = xr.align(dataarray, climatology_da, join="left", copy=False)
     else:
+        if time_dim is None:
+            time_dim = _tools._get_time_dim(dataarray)
         # The quantiles of each value are compared in one chunk
         climatology_da = _climatology_of_time_steps(
             dataarray, climatology_da, clim_freq, str(time_dim), chunks={quantile_dim: -1}
