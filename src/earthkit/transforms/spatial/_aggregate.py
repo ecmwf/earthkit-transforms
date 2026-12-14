@@ -16,6 +16,7 @@ from __future__ import annotations
 import functools
 import inspect
 import typing as T
+import warnings
 from copy import deepcopy
 
 import pandas as pd
@@ -364,6 +365,45 @@ def area_to_geodataframe_decorator(func):
     return wrapper
 
 
+def _split_spatial_variables(
+    dataset: xr.Dataset, lat_key: str | None = None, lon_key: str | None = None
+) -> tuple[list[T.Hashable], list[T.Hashable]]:
+    """Split the data variables of a Dataset by whether they have the spatial dimensions.
+
+    Returns
+    -------
+    tuple[list, list]
+        The names of the variables that have all the spatial dimensions, and the names of the
+        variables that have none of them.
+
+    Raises
+    ------
+    ValueError
+        If a variable has only some of the spatial dimensions, or if no variable has them.
+    """
+    spatial_dims = get_spatial_info(dataset, lat_key=lat_key, lon_key=lon_key)["spatial_dims"]
+    spatial_vars: list[T.Hashable] = []
+    non_spatial_vars: list[T.Hashable] = []
+    for name, variable in dataset.data_vars.items():
+        present = [dim for dim in spatial_dims if dim in variable.dims]
+        if len(present) == len(spatial_dims):
+            spatial_vars.append(name)
+        elif not present:
+            non_spatial_vars.append(name)
+        else:
+            raise ValueError(
+                f"Data variable {name!r} has dimensions {variable.dims}, which include only some of the "
+                f"spatial dimensions {tuple(spatial_dims)}. Select the variables to process before calling "
+                "this method."
+            )
+    if not spatial_vars:
+        raise ValueError(
+            f"No data variable in the dataset has the spatial dimensions {tuple(spatial_dims)}. "
+            f"Data variables: {list(dataset.data_vars)}"
+        )
+    return spatial_vars, non_spatial_vars
+
+
 def _spatial_format_handler(func):
     """Apply format conversions without importing GeoPandas until it is needed."""
 
@@ -424,7 +464,8 @@ def mask(
     Parameters
     ----------
     dataarray :
-        Xarray data object (must have geospatial coordinates).
+        Xarray data object (must have geospatial coordinates). In a Dataset, data variables
+        without the spatial dimensions are not masked, they are returned unchanged.
     geodataframe :
         Geopandas Dataframe containing the polygons for aggregations.
         Either ``geodataframe`` or ``area`` must be provided, but not both.
@@ -463,6 +504,15 @@ def mask(
     """
     if geodataframe is None:
         raise ValueError("Either 'geodataframe' or 'area' must be provided.")
+    # Variables without the spatial dimensions are not masked, they are returned unchanged
+    non_spatial_data: xr.Dataset | None = None
+    variable_order: list[T.Hashable] = []
+    if isinstance(dataarray, xr.Dataset):
+        spatial_vars, non_spatial_vars = _split_spatial_variables(dataarray, lat_key=lat_key, lon_key=lon_key)
+        if non_spatial_vars:
+            variable_order = list(dataarray.data_vars)
+            non_spatial_data = dataarray[non_spatial_vars]
+            dataarray = dataarray[spatial_vars]
     spatial_info = get_spatial_info(dataarray, lat_key=lat_key, lon_key=lon_key)
     # Get spatial info required by mask functions:
     mask_kwargs = {**mask_kwargs, **{key: spatial_info[key] for key in ["lat_key", "lon_key", "regular"]}}
@@ -492,6 +542,9 @@ def mask(
 
     out.attrs.update(geodataframe.attrs)
 
+    if non_spatial_data is not None:
+        out = out.assign(non_spatial_data.data_vars)[variable_order]
+
     return out
 
 
@@ -511,7 +564,9 @@ def reduce(
     Parameters
     ----------
     dataarray :
-        Xarray data object (must have geospatial coordinates).
+        Xarray data object (must have geospatial coordinates). In a Dataset, data variables
+        without the spatial dimensions are not reduced: they are returned unchanged in xarray
+        output, and left out, with a warning, of pandas output.
     geodataframe :
         Geopandas Dataframe containing the polygons for aggregations.
         Cannot be provided together with ``area``.
@@ -572,22 +627,36 @@ def reduce(
 
     if isinstance(dataarray, xr.Dataset):
         return_as: str = kwargs.pop("return_as", "xarray")
+        spatial_vars, non_spatial_vars = _split_spatial_variables(
+            dataarray, lat_key=kwargs.get("lat_key"), lon_key=kwargs.get("lon_key")
+        )
         if return_as in ["xarray"]:
+            # Variables without the spatial dimensions are returned unchanged
             out_ds = xr.Dataset().assign_attrs(dataarray.attrs)
             for var in dataarray.data_vars:
+                if var in non_spatial_vars:
+                    out_ds[var] = dataarray[var]
+                    continue
                 out_da = _reduce_dataarray_as_xarray(
                     dataarray[var], geodataframe=geodataframe, mask_arrays=_mask_arrays, **kwargs
                 )
                 out_ds[out_da.name] = out_da
             return out_ds
         elif "pandas" in return_as:
+            if non_spatial_vars:
+                warnings.warn(
+                    "Data variables without the spatial dimensions are not included in the pandas output: "
+                    f"{non_spatial_vars}",
+                    UserWarning,
+                    stacklevel=2,
+                )
             if geodataframe is not None:
                 out = geodataframe
-                for var in dataarray.data_vars:
+                for var in spatial_vars:
                     out = _reduce_dataarray_as_pandas(dataarray[var], geodataframe=out, **kwargs)
             else:
                 out = None
-                for var in dataarray.data_vars:
+                for var in spatial_vars:
                     _out = _reduce_dataarray_as_pandas(dataarray[var], mask_arrays=_mask_arrays, **kwargs)
                     if out is None:
                         out = _out

@@ -1112,3 +1112,98 @@ def test_reduce_dataset_with_area():
     result = spatial.reduce(ds, area=area, how="mean")
     assert isinstance(result, xr.Dataset)
     assert "var" in result
+
+
+# ---------------------------------------------------------------------------
+# Datasets with data variables that do not have the spatial dimensions
+# ---------------------------------------------------------------------------
+
+
+def _mixed_dataset():
+    """Dataset with one gridded variable and two variables without the spatial dimensions."""
+    time = [0, 1]
+    return xr.Dataset(
+        {
+            "t2m": (("time", "latitude", "longitude"), np.stack([SAMPLE_ARRAY.values] * 2).astype(float)),
+            "station_count": (("time",), [5, 6]),
+            "scalar": ((), 42.0),
+        },
+        coords={"time": time, "latitude": SAMPLE_ARRAY.latitude, "longitude": SAMPLE_ARRAY.longitude},
+        attrs={"title": "mixed"},
+    )
+
+
+_MIXED_GDF = gpd.GeoDataFrame(geometry=[Polygon([(-1, -1), (-1, 61), (31, 61), (31, -1)])])
+
+
+def test_spatial_reduce_dataset_keeps_non_spatial_variables():
+    ds = _mixed_dataset()
+    result = spatial.reduce(ds, how="mean")
+    assert list(result.data_vars) == ["t2m", "station_count", "scalar"]
+    assert result["t2m"].dims == ("time",)
+    np.testing.assert_allclose(result["t2m"].values, [2.0, 2.0])
+    xr.testing.assert_identical(result["station_count"], ds["station_count"])
+    xr.testing.assert_identical(result["scalar"], ds["scalar"])
+    assert result.attrs["title"] == "mixed"
+
+
+def test_spatial_reduce_dataset_keeps_non_spatial_variables_with_weights():
+    ds = _mixed_dataset()
+    result = spatial.reduce(ds, how="mean", weights="latitude")
+    xr.testing.assert_allclose(result["t2m"], spatial.reduce(ds["t2m"], how="mean", weights="latitude"))
+    xr.testing.assert_identical(result["station_count"], ds["station_count"])
+
+
+def test_spatial_reduce_dataset_keeps_non_spatial_variables_with_geodataframe():
+    ds = _mixed_dataset()
+    result = spatial.reduce(ds, _MIXED_GDF, how="mean", all_touched=False)
+    assert set(result["t2m"].dims) == {"index", "time"}
+    xr.testing.assert_allclose(result["t2m"], spatial.reduce(ds["t2m"], _MIXED_GDF, how="mean", all_touched=False))
+    xr.testing.assert_identical(result["station_count"], ds["station_count"])
+    xr.testing.assert_identical(result["scalar"], ds["scalar"])
+
+
+def test_spatial_reduce_dataset_keeps_non_spatial_variables_with_area():
+    ds = _mixed_dataset()
+    result = spatial.reduce(ds, area={"north": 91, "south": -1, "east": 91, "west": -1}, how="mean")
+    assert "index" in result["t2m"].dims
+    xr.testing.assert_identical(result["station_count"], ds["station_count"])
+
+
+def test_spatial_reduce_dataset_pandas_warns_about_non_spatial_variables():
+    ds = _mixed_dataset()
+    with pytest.warns(UserWarning, match="station_count"):
+        result = spatial.reduce(ds, _MIXED_GDF, how="mean", return_as="pandas")
+    assert "t2m" in result.columns
+    assert "station_count" not in result.columns
+    assert "scalar" not in result.columns
+
+
+def test_spatial_reduce_dataset_partial_spatial_dims_raises():
+    ds = _mixed_dataset().assign(zonal=(("latitude",), [1.0, 2.0, 3.0]))
+    with pytest.raises(ValueError, match="only some of the spatial dimensions"):
+        spatial.reduce(ds, how="mean")
+
+
+def test_spatial_reduce_dataset_without_spatial_variables_raises():
+    # The latitude and longitude coordinates remain, but no data variable uses them
+    ds = _mixed_dataset().drop_vars("t2m")
+    with pytest.raises(ValueError, match="No data variable in the dataset has the spatial dimensions"):
+        spatial.reduce(ds, how="mean")
+
+
+def test_spatial_mask_dataset_keeps_non_spatial_variables():
+    ds = _mixed_dataset()
+    result = spatial.mask(ds, _MIXED_GDF, chunk=False, all_touched=False)
+    assert list(result.data_vars) == ["t2m", "station_count", "scalar"]
+    assert set(result["t2m"].dims) == {"index", "time", "latitude", "longitude"}
+    xr.testing.assert_identical(result["t2m"], spatial.mask(ds["t2m"], _MIXED_GDF, chunk=False, all_touched=False))
+    xr.testing.assert_identical(result["station_count"], ds["station_count"])
+    xr.testing.assert_identical(result["scalar"], ds["scalar"])
+
+
+def test_spatial_mask_dataset_keeps_non_spatial_variables_irregular_grid():
+    ds = xr.Dataset({"var": _MCP_DA, "count": ((), 3)})
+    result = spatial.mask(ds, _MASK_GDF_TWO, lat_key="latitude", lon_key="longitude", chunk=False)
+    assert set(result["var"].dims) == {"index", "points"}
+    xr.testing.assert_identical(result["count"], ds["count"])
