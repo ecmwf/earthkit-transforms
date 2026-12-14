@@ -93,89 +93,103 @@ def _get_time_dim(dataarray: xr.Dataset | xr.DataArray) -> str:
     try:
         return get_dim_key(dataarray, "t", raise_error=True)
     except ValueError as err:
+        if "t" in dataarray.dims:
+            return "t"
         raise ValueError(
             f"Unable to find a time dimension in data with dims {tuple(dataarray.dims)}; "
             "please specify it with 'time_dim'."
         ) from err
 
 
-def time_dim_decorator(func):
-    @functools.wraps(func)
-    def wrapper(
-        dataarray: xr.Dataset | xr.DataArray,
-        *args,
-        time_dim: str | None = None,
-        time_shift: dict | str | pd.Timedelta | xr.DataArray | None = None,
-        remove_partial_periods: bool = False,
-        **kwargs,
-    ):
-        if time_dim is None:
-            if not isinstance(dataarray, (xr.Dataset, xr.DataArray)):
-                return func(dataarray, *args, **kwargs)
-            time_dim = _get_time_dim(dataarray)
+def time_dim_decorator(func: T.Callable | None = None, *, require_time_dim: bool = True):
+    def decorator(f):
+        @functools.wraps(f)
+        def wrapper(
+            dataarray: xr.Dataset | xr.DataArray,
+            *args,
+            time_dim: str | None = None,
+            time_shift: dict | str | pd.Timedelta | xr.DataArray | None = None,
+            remove_partial_periods: bool = False,
+            **kwargs,
+        ):
+            if time_dim is None:
+                if not isinstance(dataarray, (xr.Dataset, xr.DataArray)):
+                    return f(dataarray, *args, **kwargs)
+                if require_time_dim or time_shift is not None:
+                    time_dim = _get_time_dim(dataarray)
+                else:
+                    try:
+                        time_dim = _get_time_dim(dataarray)
+                    except ValueError:
+                        time_dim = None
 
-        # Timedelta interpretation of time_shift takes precedence over coordinate lookup
-        if isinstance(time_shift, str):
-            try:
-                time_shift = pd.Timedelta(time_shift)
-            except ValueError:
-                time_shift = dataarray.coords[time_shift]
+            # Timedelta interpretation of time_shift takes precedence over coordinate lookup
+            if isinstance(time_shift, str):
+                try:
+                    time_shift = pd.Timedelta(time_shift)
+                except ValueError:
+                    time_shift = dataarray.coords[time_shift]
 
-        if isinstance(time_shift, xr.DataArray):
-            if time_dim in time_shift.dims:
-                raise NotImplementedError(
-                    "Time-varying time shifts (e.g. daylight saving time) are not "
-                    "supported. The 'time_shift' coordinate must not depend on the "
-                    f"time dimension ('{time_dim}')."
-                )
-            # Split into groups of unique time_shift and process individually
-            unique_shifts = np.unique(time_shift.values)
-            if unique_shifts.size > 1:
-                # Attach time_shift as a coordinate so it is available in the
-                # mapped (recursive) calls
-                time_shift_coord = "__TIME_SHIFT"
-                while time_shift_coord in dataarray.coords:
-                    time_shift_coord = "_" + time_shift_coord
-                return (
-                    dataarray.assign_coords({time_shift_coord: time_shift})
-                    .groupby(time_shift_coord)
-                    .map(
-                        wrapper,
-                        args=args,
-                        time_dim=time_dim,
-                        time_shift=time_shift_coord,
-                        remove_partial_periods=remove_partial_periods,
-                        **kwargs,
+            if isinstance(time_shift, xr.DataArray):
+                if time_dim in time_shift.dims:
+                    raise NotImplementedError(
+                        "Time-varying time shifts (e.g. daylight saving time) are not "
+                        "supported. The 'time_shift' coordinate must not depend on the "
+                        f"time dimension ('{time_dim}')."
                     )
-                    .drop_vars(time_shift_coord)
-                )
-            # Break the recursion for unique time_shift
-            else:
-                time_shift = unique_shifts[0]
-                assert not isinstance(time_shift, xr.DataArray)
+                # Split into groups of unique time_shift and process individually
+                unique_shifts = np.unique(time_shift.values)
+                if unique_shifts.size > 1:
+                    # Attach time_shift as a coordinate so it is available in the
+                    # mapped (recursive) calls
+                    time_shift_coord = "__TIME_SHIFT"
+                    while time_shift_coord in dataarray.coords:
+                        time_shift_coord = "_" + time_shift_coord
+                    return (
+                        dataarray.assign_coords({time_shift_coord: time_shift})
+                        .groupby(time_shift_coord)
+                        .map(
+                            wrapper,
+                            args=args,
+                            time_dim=time_dim,
+                            time_shift=time_shift_coord,
+                            remove_partial_periods=remove_partial_periods,
+                            **kwargs,
+                        )
+                        .drop_vars(time_shift_coord)
+                    )
+                # Break the recursion for unique time_shift
+                else:
+                    time_shift = unique_shifts[0]
+                    assert not isinstance(time_shift, xr.DataArray)
 
-        if time_shift is not None:
-            # Create timedelta from dict
-            if isinstance(time_shift, dict):
-                time_shift = pd.Timedelta(**time_shift)
-            else:
-                time_shift = pd.Timedelta(time_shift)
+            if time_shift is not None:
+                # Create timedelta from dict
+                if isinstance(time_shift, dict):
+                    time_shift = pd.Timedelta(**time_shift)
+                else:
+                    time_shift = pd.Timedelta(time_shift)
 
-            # Convert timedelta to timedelta64 (TODO: may need to be more robust here)
-            time_coord = dataarray.coords[time_dim] + time_shift  # type: ignore
-            time_coord = time_coord.assign_attrs({"time_shift": f"{time_shift}"})
+                # Convert timedelta to timedelta64 (TODO: may need to be more robust here)
+                time_coord = dataarray.coords[time_dim] + time_shift  # type: ignore
+                time_coord = time_coord.assign_attrs({"time_shift": f"{time_shift}"})
 
-            dataarray = dataarray.assign_coords({time_dim: time_coord})
+                dataarray = dataarray.assign_coords({time_dim: time_coord})
 
-        result = func(dataarray, *args, time_dim=time_dim, **kwargs)
+            result = f(dataarray, *args, time_dim=time_dim, **kwargs)
 
-        # If we want only full days then chop off the first and last day if we have time_shift
-        if remove_partial_periods and time_shift and isinstance(result, (xr.Dataset, xr.DataArray)):
-            return result.isel({time_dim: slice(1, -1)})
+            # If we want only full days then chop off the first and last day if we have time_shift
+            if remove_partial_periods and time_shift and isinstance(result, (xr.Dataset, xr.DataArray)):
+                return result.isel({time_dim: slice(1, -1)})
 
-        return result
+            return result
 
-    return wrapper
+        return wrapper
+
+    if func is None:
+        return decorator
+
+    return decorator(func)
 
 
 GROUPBY_KWARGS = ["frequency", "bin_widths"]

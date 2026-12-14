@@ -10,7 +10,7 @@ except ImportError:
 import pandas as pd
 import xarray as xr
 
-from earthkit.transforms import temporal
+from earthkit.transforms import climatology, temporal
 from earthkit.transforms._tools import (
     _is_evenly_spaced,
     ensure_list,
@@ -120,6 +120,46 @@ def test_time_dim_decorator_non_xarray_passthrough():
         result_obj, result_time_dim = time_dim_decorator(dummy_func)(obj)
         assert result_obj is obj
         assert result_time_dim is None
+
+
+def test_time_dim_named_t_preserved_distinct_from_t_variable():
+    da_hourly = xr.DataArray(
+        np.arange(48.0),
+        dims=["t"],
+        coords={"t": pd.date_range("2020-01-01", periods=48, freq="h")},
+        name="u",
+    )
+    assert time_dim_decorator(dummy_func)(da_hourly)[1] == "t"
+
+    daily = temporal.daily_mean(da_hourly)
+    assert daily.dims == ("t",)
+    np.testing.assert_allclose(daily.values, [11.5, 35.5])
+
+    da_monthly = xr.DataArray(
+        [1.0, 2.0, 3.0],
+        dims=["t"],
+        coords={"t": pd.date_range("2023-01-01", periods=3, freq="MS")},
+        name="u",
+    )
+    np.testing.assert_array_equal(standard_weights(da_monthly, "days_in_month").values, [31, 28, 31])
+
+
+def test_quantile_categories_without_time_dim():
+    da = xr.DataArray([0.0, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0], dims=["x"], name="var")
+    clim = xr.DataArray([1.0, 2.0, 3.0], dims=["quantile"], coords={"quantile": [0.25, 0.5, 0.75]}, name="var")
+    result = climatology.quantile_categories(da, clim)
+    np.testing.assert_array_equal(result.values, [0, 1, 1, 2, 2, 3, 3])
+
+    da_coords = xr.DataArray([0.0, 1.0, 2.0, 3.0], dims=["x"], coords={"x": [0, 1, 2, 3]}, name="var")
+    clim_coords = xr.DataArray([[1.0, 1.0], [2.0, 2.0]], dims=["quantile", "x"], coords={"x": [1, 2]}, name="var")
+    result_coords = climatology.quantile_categories(da_coords, clim_coords)
+    np.testing.assert_array_equal(result_coords.values, [np.nan, 1, 2, np.nan])
+
+    clim_monthly = xr.DataArray(
+        [[1.0, -1.0]], dims=["quantile", "month"], coords={"quantile": [0.5], "month": [1, 2]}, name="var"
+    )
+    with pytest.raises(ValueError, match=r"\('x',\).*time_dim"):
+        climatology.quantile_categories(da, clim_monthly)
 
 
 # Test case for the decorator when time_shift is provided and remove_partial_periods=True
