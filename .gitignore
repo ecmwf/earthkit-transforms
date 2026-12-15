@@ -358,3 +358,5 @@ dev/
 .conda/
 .opencode/
 .opencode
+
+uv.lock

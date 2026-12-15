@@ -16,6 +16,7 @@ from __future__ import annotations
 import functools
 import inspect
 import typing as T
+import warnings
 from copy import deepcopy
 
 import pandas as pd
@@ -364,6 +365,58 @@ def area_to_geodataframe_decorator(func):
     return wrapper
 
 
+def _split_spatial_variables(
+    dataset: xr.Dataset, lat_key: str | None = None, lon_key: str | None = None
+) -> tuple[dict[tuple[str, str], list[T.Hashable]], list[T.Hashable]]:
+    """Split the data variables of a Dataset by the spatial grid they are on.
+
+    The spatial dimensions are detected for each variable on its own, so a Dataset can hold
+    variables on different grids, for example ``latitude``/``longitude`` and ``lat``/``lon``.
+
+    Returns
+    -------
+    tuple[dict, list]
+        The names of the variables that have spatial dimensions, grouped by the
+        ``(lat_key, lon_key)`` of their grid, and the names of the variables that have none.
+
+    Raises
+    ------
+    ValueError
+        If a variable has only some of the spatial dimensions of a grid in the dataset,
+        or if no variable has spatial dimensions.
+    """
+    spatial_groups: dict[tuple[str, str], list[T.Hashable]] = {}
+    grid_dims: set[T.Hashable] = set()
+    unresolved: list[T.Hashable] = []
+    for name in dataset.data_vars:
+        try:
+            info = get_spatial_info(dataset[name], lat_key=lat_key, lon_key=lon_key)
+        except KeyError:
+            # The variable does not have both latitude and longitude coordinates
+            unresolved.append(name)
+            continue
+        spatial_groups.setdefault((info["lat_key"], info["lon_key"]), []).append(name)
+        grid_dims.update(info["spatial_dims"])
+
+    if not spatial_groups:
+        raise ValueError(
+            "No data variable in the dataset has the spatial dimensions (latitude and longitude). "
+            f"Data variables: {list(dataset.data_vars)}"
+        )
+
+    non_spatial_vars: list[T.Hashable] = []
+    for name in unresolved:
+        partial = [dim for dim in dataset[name].dims if dim in grid_dims]
+        if partial:
+            raise ValueError(
+                f"Data variable {name!r} has dimensions {dataset[name].dims}, which include only some of the "
+                f"spatial dimensions of the dataset ({tuple(partial)}). Select the variables to process "
+                "before calling this method."
+            )
+        non_spatial_vars.append(name)
+    return spatial_groups, non_spatial_vars
+
+
 def _spatial_format_handler(func):
     """Apply format conversions without importing GeoPandas until it is needed."""
 
@@ -424,7 +477,8 @@ def mask(
     Parameters
     ----------
     dataarray :
-        Xarray data object (must have geospatial coordinates).
+        Xarray data object (must have geospatial coordinates). In a Dataset, data variables
+        without the spatial dimensions are not masked, they are returned unchanged.
     geodataframe :
         Geopandas Dataframe containing the polygons for aggregations.
         Either ``geodataframe`` or ``area`` must be provided, but not both.
@@ -463,10 +517,62 @@ def mask(
     """
     if geodataframe is None:
         raise ValueError("Either 'geodataframe' or 'area' must be provided.")
+    mask_dim_index = get_mask_dim_index(mask_dim, geodataframe)
+
+    if isinstance(dataarray, xr.Dataset):
+        spatial_groups, non_spatial_vars = _split_spatial_variables(dataarray, lat_key=lat_key, lon_key=lon_key)
+        if len(spatial_groups) == 1 and not non_spatial_vars:
+            ((grid_lat_key, grid_lon_key),) = spatial_groups
+            return _mask_single_grid(
+                dataarray,
+                geodataframe,
+                mask_dim_index,
+                grid_lat_key,
+                grid_lon_key,
+                chunk,
+                union_geometries,
+                mask_kwargs,
+            )
+        # Each grid is masked on its own; variables without the spatial dimensions
+        # are not masked, they are returned unchanged
+        parts = [
+            _mask_single_grid(
+                dataarray[names],
+                geodataframe,
+                mask_dim_index,
+                grid_lat_key,
+                grid_lon_key,
+                chunk,
+                union_geometries,
+                mask_kwargs,
+            )
+            for (grid_lat_key, grid_lon_key), names in spatial_groups.items()
+        ]
+        if non_spatial_vars:
+            parts.append(dataarray[non_spatial_vars])
+        out = xr.merge(parts, compat="override", join="outer", combine_attrs="override")
+        out.attrs = {**dataarray.attrs, **geodataframe.attrs}
+        return out[list(dataarray.data_vars)]
+
+    return _mask_single_grid(
+        dataarray, geodataframe, mask_dim_index, lat_key, lon_key, chunk, union_geometries, mask_kwargs
+    )
+
+
+def _mask_single_grid(
+    dataarray: xr.Dataset | xr.DataArray,
+    geodataframe: gpd.GeoDataFrame,
+    mask_dim_index: pd.Index,
+    lat_key: str | None,
+    lon_key: str | None,
+    chunk: bool,
+    union_geometries: bool,
+    mask_kwargs: dict[str, T.Any],
+) -> xr.Dataset | xr.DataArray:
+    """Mask data whose variables are all on the same spatial grid."""
     spatial_info = get_spatial_info(dataarray, lat_key=lat_key, lon_key=lon_key)
     # Get spatial info required by mask functions:
     mask_kwargs = {**mask_kwargs, **{key: spatial_info[key] for key in ["lat_key", "lon_key", "regular"]}}
-    mask_dim_index = get_mask_dim_index(mask_dim, geodataframe)
 
     if union_geometries:
         loop_masks = [shapes_to_mask(geodataframe, dataarray, **mask_kwargs)]
@@ -511,7 +617,9 @@ def reduce(
     Parameters
     ----------
     dataarray :
-        Xarray data object (must have geospatial coordinates).
+        Xarray data object (must have geospatial coordinates). In a Dataset, data variables
+        without the spatial dimensions are not reduced: they are returned unchanged in xarray
+        output, and left out, with a warning, of pandas output.
     geodataframe :
         Geopandas Dataframe containing the polygons for aggregations.
         Cannot be provided together with ``area``.
@@ -572,22 +680,38 @@ def reduce(
 
     if isinstance(dataarray, xr.Dataset):
         return_as: str = kwargs.pop("return_as", "xarray")
+        # Each variable is reduced on its own, over the spatial dimensions detected for it
+        spatial_groups, non_spatial_vars = _split_spatial_variables(
+            dataarray, lat_key=kwargs.get("lat_key"), lon_key=kwargs.get("lon_key")
+        )
+        spatial_vars = [name for name in dataarray.data_vars if name not in non_spatial_vars]
         if return_as in ["xarray"]:
+            # Variables without the spatial dimensions are returned unchanged
             out_ds = xr.Dataset().assign_attrs(dataarray.attrs)
             for var in dataarray.data_vars:
+                if var in non_spatial_vars:
+                    out_ds[var] = dataarray[var]
+                    continue
                 out_da = _reduce_dataarray_as_xarray(
                     dataarray[var], geodataframe=geodataframe, mask_arrays=_mask_arrays, **kwargs
                 )
                 out_ds[out_da.name] = out_da
             return out_ds
         elif "pandas" in return_as:
+            if non_spatial_vars:
+                warnings.warn(
+                    "Data variables without the spatial dimensions are not included in the pandas output: "
+                    f"{non_spatial_vars}",
+                    UserWarning,
+                    stacklevel=2,
+                )
             if geodataframe is not None:
                 out = geodataframe
-                for var in dataarray.data_vars:
+                for var in spatial_vars:
                     out = _reduce_dataarray_as_pandas(dataarray[var], geodataframe=out, **kwargs)
             else:
                 out = None
-                for var in dataarray.data_vars:
+                for var in spatial_vars:
                     _out = _reduce_dataarray_as_pandas(dataarray[var], mask_arrays=_mask_arrays, **kwargs)
                     if out is None:
                         out = _out

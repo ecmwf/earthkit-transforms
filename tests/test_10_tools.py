@@ -448,6 +448,48 @@ def test_get_spatial_info_non_uniform():
     assert result["spatial_dims"] == ["lat", "lon"]
 
 
+_GRID = xr.DataArray(
+    np.ones((3, 4)),
+    dims=("latitude", "longitude"),
+    coords={"latitude": [0.0, 1.0, 2.0], "longitude": [0.0, 1.0, 2.0, 3.0]},
+)
+
+
+@pytest.mark.parametrize(
+    "selection, scalar_coords",
+    [
+        ({"latitude": 0, "longitude": 0}, ["latitude", "longitude"]),
+        ({"latitude": 0}, ["latitude"]),
+        ({"longitude": 0}, ["longitude"]),
+    ],
+)
+def test_get_spatial_info_scalar_coords_raises(selection, scalar_coords):
+    dataarray = _GRID.isel(selection)
+    with pytest.raises(ValueError, match="does not aggregate over scalar coordinates") as excinfo:
+        get_spatial_info(dataarray)
+    assert str(scalar_coords) in str(excinfo.value)
+
+
+def test_get_spatial_info_scalar_coords_explicit_keys_raises():
+    dataarray = _GRID.isel(latitude=0, longitude=0)
+    with pytest.raises(ValueError, match="does not aggregate over scalar coordinates"):
+        get_spatial_info(dataarray, lat_key="latitude", lon_key="longitude")
+
+
+def test_get_spatial_info_scalar_coords_detected_by_standard_name():
+    dataarray = _GRID.rename(latitude="y_c", longitude="x_c").isel(y_c=0, x_c=0)
+    dataarray["y_c"].attrs["standard_name"] = "latitude"
+    dataarray["x_c"].attrs["standard_name"] = "longitude"
+    with pytest.raises(ValueError, match=r"\['y_c', 'x_c'\] are scalar"):
+        get_spatial_info(dataarray)
+
+
+def test_get_spatial_info_ignores_extra_scalar_coord_when_dimension_found():
+    # A scalar "lat" coordinate does not matter when "latitude" is a dimension
+    dataarray = _GRID.assign_coords(lat=5.0)
+    assert get_spatial_info(dataarray)["spatial_dims"] == ["latitude", "longitude"]
+
+
 @pytest.mark.parametrize(
     "values, expected",
     [
