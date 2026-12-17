@@ -1058,6 +1058,74 @@ def test_reusable_masks_reduce_multiple_variables_and_dates():
     np.testing.assert_allclose(result["rainfall"].sel(region="south"), [101.0, 111.0])
 
 
+def _two_region_masks(mask_dim=None, index=None, **column_kwargs):
+    """Return a two-polygon GeoDataFrame, its reusable masks and the data they apply to."""
+    gdf = gpd.GeoDataFrame({"geometry": [_BOX_A, _BOX_B], **column_kwargs}, index=index)
+    masks = spatial.shapes_to_masks(
+        gdf, _MCP_DA, regular=False, mask_dim=mask_dim, lat_key="latitude", lon_key="longitude"
+    )
+    return gdf, masks
+
+
+def test_reusable_masks_accept_single_entry_mask_dim_dict():
+    """A one-entry mask_dim dictionary supplies the labels for reusable masks."""
+    mask_dim = {"region": ["north", "south"]}
+    gdf, masks = _two_region_masks(mask_dim=mask_dim)
+
+    direct = spatial.reduce(_MCP_DA, gdf, mask_dim=mask_dim, lat_key="latitude", lon_key="longitude")
+    precomputed = spatial.reduce(_MCP_DA, mask_arrays=masks, lat_key="latitude", lon_key="longitude")
+
+    assert list(precomputed["region"].values) == ["north", "south"]
+    xr.testing.assert_equal(precomputed, direct)
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        pd.to_datetime(["2020-01-01", "2020-01-02"]),
+        pd.to_timedelta(["1 day", "2 days"]),
+    ],
+)
+def test_reusable_masks_keep_datetime_and_timedelta_labels(labels):
+    """Datetime and timedelta labels keep their type when masks are reused."""
+    gdf, masks = _two_region_masks(mask_dim="when", when=labels)
+
+    direct = spatial.reduce(_MCP_DA, gdf, mask_dim="when", lat_key="latitude", lon_key="longitude")
+    precomputed = spatial.reduce(_MCP_DA, mask_arrays=masks, lat_key="latitude", lon_key="longitude")
+
+    assert precomputed["when"].dtype == direct["when"].dtype
+    xr.testing.assert_equal(precomputed, direct)
+    np.testing.assert_allclose(precomputed.sel(when=labels[0]).item(), direct.sel(when=labels[0]).item())
+
+
+@pytest.mark.parametrize("mask_dim", ["points", None])
+def test_reusable_masks_label_name_can_match_spatial_dimension(mask_dim):
+    """A label named like a spatial dimension (here "points", or the default "index") still works."""
+    # The default label name is "index", so also make the target's spatial dimension "index".
+    target = _MCP_DA if mask_dim else _MCP_DA.rename({"points": "index"})
+    gdf = gpd.GeoDataFrame({"geometry": [_BOX_A, _BOX_B]})
+    masks = spatial.shapes_to_masks(
+        gdf, target, regular=False, mask_dim=mask_dim, lat_key="latitude", lon_key="longitude"
+    )
+
+    direct = spatial.reduce(target, gdf, mask_dim=mask_dim, lat_key="latitude", lon_key="longitude")
+    precomputed = spatial.reduce(target, mask_arrays=masks, lat_key="latitude", lon_key="longitude")
+
+    xr.testing.assert_equal(precomputed, direct)
+
+
+def test_reusable_masks_pandas_dataset_keeps_labels():
+    """Reducing a Dataset to pandas with reusable masks uses the recovered labels as the index."""
+    _, masks = _two_region_masks(mask_dim="region", region=["north", "south"])
+    data = xr.Dataset({"temperature": _MCP_DA, "rainfall": _MCP_DA + 100})
+
+    result = spatial.reduce(data, mask_arrays=masks, lat_key="latitude", lon_key="longitude", return_as="pandas")
+
+    assert result.index.name == "region"
+    assert list(result.index) == ["north", "south"]
+    assert "index" not in result.columns
+
+
 # ---------------------------------------------------------------------------
 # area kwarg tests — no network required
 # ---------------------------------------------------------------------------

@@ -34,7 +34,10 @@ from earthkit.transforms._tools import (
 if T.TYPE_CHECKING:
     import geopandas as gpd
 
+# Labels from shapes_to_masks are kept in the attributes of each mask, not as coordinates,
+# so that a label name can safely match a spatial dimension such as "index" or "points".
 _MASK_DIM_ATTR = "_earthkit_mask_dim"
+_MASK_LABEL_ATTR = "_earthkit_mask_label"
 
 
 def _transform_from_latlon(lat, lon):
@@ -183,15 +186,17 @@ def _array_mask_iterator(mask_arrays):
 
 def _mask_arrays_dim_index(mask_arrays: list[xr.DataArray]) -> pd.Index | None:
     """Return labels attached by :func:`shapes_to_masks`, if present."""
-    mask_dims = {getattr(mask_array, "attrs", {}).get(_MASK_DIM_ATTR) for mask_array in mask_arrays}
+    all_attrs = [getattr(mask_array, "attrs", {}) for mask_array in mask_arrays]
+    mask_dims = {attrs.get(_MASK_DIM_ATTR) for attrs in all_attrs}
     if len(mask_dims) != 1:
         return None
 
     mask_dim = mask_dims.pop()
-    if mask_dim is None or any(mask_dim not in mask_array.coords for mask_array in mask_arrays):
+    if mask_dim is None or any(_MASK_LABEL_ATTR not in attrs for attrs in all_attrs):
         return None
 
-    return pd.Index([mask_array.coords[mask_dim].item() for mask_array in mask_arrays], name=mask_dim)
+    # The labels are stored as pandas scalars, so pandas restores datetime and timedelta types.
+    return pd.Index([attrs[_MASK_LABEL_ATTR] for attrs in all_attrs], name=mask_dim)
 
 
 def _shape_mask_iterator(shapes, target, regular=True, **kwargs):
@@ -262,7 +267,7 @@ def shapes_to_masks(
         return masks
 
     return [
-        mask.assign_coords({mask_dim_index.name: label}).assign_attrs({_MASK_DIM_ATTR: mask_dim_index.name})
+        mask.assign_attrs({_MASK_DIM_ATTR: mask_dim_index.name, _MASK_LABEL_ATTR: label})
         for mask, label in zip(masks, mask_dim_index)
     ]
 
@@ -320,7 +325,7 @@ def get_mask_dim_index(
             mask_dim_index = geodataframe.index.rename(mask_dim)
     elif isinstance(mask_dim, dict):
         assert len(mask_dim) == 1, "If provided as a dictionary, mask_dim should have only one key value pair"
-        _mask_dim, _mask_dim_values = mask_dim.items()
+        ((_mask_dim, _mask_dim_values),) = mask_dim.items()
         mask_dim_index = pd.Index(_mask_dim_values, name=_mask_dim)
     elif mask_dim is None:
         # Use the index of the data frame
@@ -630,11 +635,17 @@ def reduce(
             else:
                 out = None
                 for var in dataarray.data_vars:
-                    _out = _reduce_dataarray_as_pandas(dataarray[var], mask_arrays=_mask_arrays, **kwargs)
+                    _out = _reduce_dataarray_as_pandas(
+                        dataarray[var],
+                        mask_arrays=_mask_arrays,
+                        precomputed_mask_dim_index=precomputed_mask_dim_index,
+                        **kwargs,
+                    )
                     if out is None:
                         out = _out
                     else:
-                        out = pd.merge(out, _out)
+                        # Each variable is a column on the same (mask label, coordinate) index.
+                        out = out.join(_out)
             return out
         else:
             raise TypeError("Return as type not recognised or incompatible with inputs")
@@ -862,7 +873,11 @@ def _reduce_dataarray_as_pandas(
     reduce_attrs = {f"{dataarray.name}": dataarray.attrs, f"{out_xr.name}": out_xr.attrs}
 
     if geodataframe is None:
-        mask_dim = kwargs.get("mask_dim", "index")
+        precomputed_mask_dim_index = kwargs.get("precomputed_mask_dim_index")
+        if precomputed_mask_dim_index is not None:
+            mask_dim = precomputed_mask_dim_index.name
+        else:
+            mask_dim = kwargs.get("mask_dim", "index")
         if mask_dim not in out_xr.dims:
             out_xr = xr.concat([out_xr], dim=mask_dim)
         # If no geodataframe, then just convert xarray to dataframe
