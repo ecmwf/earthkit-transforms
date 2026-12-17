@@ -541,6 +541,20 @@ def test_shapes_to_masks_geodataframe():
     assert len(result) == len(gdf)
 
 
+def test_shapes_to_masks_labels_are_used_by_reduce():
+    """Masks built from a GeoDataFrame retain its labels during reduction."""
+    from earthkit.transforms.spatial import shapes_to_masks
+
+    gdf = gpd.GeoDataFrame({"geometry": [_BOX_A, _BOX_B], "region": ["north", "south"]})
+    masks = shapes_to_masks(gdf, _MCP_DA, regular=False, mask_dim="region", lat_key="latitude", lon_key="longitude")
+
+    direct = spatial.reduce(_MCP_DA, gdf, mask_dim="region", lat_key="latitude", lon_key="longitude")
+    precomputed = spatial.reduce(_MCP_DA, mask_arrays=masks, lat_key="latitude", lon_key="longitude")
+
+    assert list(precomputed["region"].values) == ["north", "south"]
+    xr.testing.assert_equal(precomputed, direct)
+
+
 @pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
 def test_shapes_to_mask_regular_grid():
     """shapes_to_mask with regular=True (rasterize path) returns a 2-D mask."""
@@ -564,6 +578,19 @@ def test_shapes_to_masks_regular_grid():
     assert len(result) == 1
     assert isinstance(result[0], xr.DataArray)
     assert set(result[0].dims) == {"lat", "lon"}
+
+
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+def test_shapes_to_masks_all_touched():
+    """all_touched changes the cells included by a reusable regular-grid mask."""
+    shape = Polygon([(0.25, 0.25), (0.25, 0.75), (0.75, 0.75), (0.75, 0.25)])
+    gdf = gpd.GeoDataFrame(geometry=[shape])
+
+    center_masks = spatial.shapes_to_masks(gdf, _REG_DA, all_touched=False)
+    touched_masks = spatial.shapes_to_masks(gdf, _REG_DA, all_touched=True)
+
+    assert np.count_nonzero(center_masks[0]) == 0
+    assert np.count_nonzero(touched_masks[0]) == 4
 
 
 # ---------------------------------------------------------------------------
@@ -1009,6 +1036,94 @@ def test_spatial_reduce_precomputed_mask_irr_list_two_masks(convention):
     result = spatial.reduce(_MCP_DA, mask_arrays=[mask_a, mask_b], how="mean", lat_key="latitude", lon_key="longitude")
     np.testing.assert_allclose(result.isel(index=0).item(), 3.0)
     np.testing.assert_allclose(result.isel(index=1).item(), 1.0)
+
+
+def test_reusable_masks_reduce_multiple_variables_and_dates():
+    """One mask set can be used for a Dataset containing several dates and variables."""
+    gdf = gpd.GeoDataFrame({"geometry": [_BOX_A, _BOX_B], "region": ["north", "south"]})
+    masks = spatial.shapes_to_masks(
+        gdf, _MCP_DA, regular=False, mask_dim="region", lat_key="latitude", lon_key="longitude"
+    )
+    data = xr.Dataset(
+        {
+            "temperature": xr.concat([_MCP_DA, _MCP_DA + 10], dim=pd.Index([1, 2], name="date")),
+            "rainfall": xr.concat([_MCP_DA + 100, _MCP_DA + 110], dim=pd.Index([1, 2], name="date")),
+        }
+    )
+
+    result = spatial.reduce(data, mask_arrays=masks, lat_key="latitude", lon_key="longitude")
+
+    assert list(result["region"].values) == ["north", "south"]
+    np.testing.assert_allclose(result["temperature"].sel(region="north"), [3.0, 13.0])
+    np.testing.assert_allclose(result["rainfall"].sel(region="south"), [101.0, 111.0])
+
+
+def _two_region_masks(mask_dim=None, index=None, **column_kwargs):
+    """Return a two-polygon GeoDataFrame, its reusable masks and the data they apply to."""
+    gdf = gpd.GeoDataFrame({"geometry": [_BOX_A, _BOX_B], **column_kwargs}, index=index)
+    masks = spatial.shapes_to_masks(
+        gdf, _MCP_DA, regular=False, mask_dim=mask_dim, lat_key="latitude", lon_key="longitude"
+    )
+    return gdf, masks
+
+
+def test_reusable_masks_accept_single_entry_mask_dim_dict():
+    """A one-entry mask_dim dictionary supplies the labels for reusable masks."""
+    mask_dim = {"region": ["north", "south"]}
+    gdf, masks = _two_region_masks(mask_dim=mask_dim)
+
+    direct = spatial.reduce(_MCP_DA, gdf, mask_dim=mask_dim, lat_key="latitude", lon_key="longitude")
+    precomputed = spatial.reduce(_MCP_DA, mask_arrays=masks, lat_key="latitude", lon_key="longitude")
+
+    assert list(precomputed["region"].values) == ["north", "south"]
+    xr.testing.assert_equal(precomputed, direct)
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        pd.to_datetime(["2020-01-01", "2020-01-02"]),
+        pd.to_timedelta(["1 day", "2 days"]),
+    ],
+)
+def test_reusable_masks_keep_datetime_and_timedelta_labels(labels):
+    """Datetime and timedelta labels keep their type when masks are reused."""
+    gdf, masks = _two_region_masks(mask_dim="when", when=labels)
+
+    direct = spatial.reduce(_MCP_DA, gdf, mask_dim="when", lat_key="latitude", lon_key="longitude")
+    precomputed = spatial.reduce(_MCP_DA, mask_arrays=masks, lat_key="latitude", lon_key="longitude")
+
+    assert precomputed["when"].dtype == direct["when"].dtype
+    xr.testing.assert_equal(precomputed, direct)
+    np.testing.assert_allclose(precomputed.sel(when=labels[0]).item(), direct.sel(when=labels[0]).item())
+
+
+@pytest.mark.parametrize("mask_dim", ["points", None])
+def test_reusable_masks_label_name_can_match_spatial_dimension(mask_dim):
+    """A label named like a spatial dimension (here "points", or the default "index") still works."""
+    # The default label name is "index", so also make the target's spatial dimension "index".
+    target = _MCP_DA if mask_dim else _MCP_DA.rename({"points": "index"})
+    gdf = gpd.GeoDataFrame({"geometry": [_BOX_A, _BOX_B]})
+    masks = spatial.shapes_to_masks(
+        gdf, target, regular=False, mask_dim=mask_dim, lat_key="latitude", lon_key="longitude"
+    )
+
+    direct = spatial.reduce(target, gdf, mask_dim=mask_dim, lat_key="latitude", lon_key="longitude")
+    precomputed = spatial.reduce(target, mask_arrays=masks, lat_key="latitude", lon_key="longitude")
+
+    xr.testing.assert_equal(precomputed, direct)
+
+
+def test_reusable_masks_pandas_dataset_keeps_labels():
+    """Reducing a Dataset to pandas with reusable masks uses the recovered labels as the index."""
+    _, masks = _two_region_masks(mask_dim="region", region=["north", "south"])
+    data = xr.Dataset({"temperature": _MCP_DA, "rainfall": _MCP_DA + 100})
+
+    result = spatial.reduce(data, mask_arrays=masks, lat_key="latitude", lon_key="longitude", return_as="pandas")
+
+    assert result.index.name == "region"
+    assert list(result.index) == ["north", "south"]
+    assert "index" not in result.columns
 
 
 # ---------------------------------------------------------------------------

@@ -34,6 +34,11 @@ from earthkit.transforms._tools import (
 if T.TYPE_CHECKING:
     import geopandas as gpd
 
+# Labels from shapes_to_masks are kept in the attributes of each mask, not as coordinates,
+# so that a label name can safely match a spatial dimension such as "index" or "points".
+_MASK_DIM_ATTR = "_earthkit_mask_dim"
+_MASK_LABEL_ATTR = "_earthkit_mask_label"
+
 
 def _transform_from_latlon(lat, lon):
     """Return an Affine transformation of input 1D arrays of lat and lon.
@@ -179,6 +184,21 @@ def _array_mask_iterator(mask_arrays):
         yield mask_array > 0
 
 
+def _mask_arrays_dim_index(mask_arrays: list[xr.DataArray]) -> pd.Index | None:
+    """Return labels attached by :func:`shapes_to_masks`, if present."""
+    all_attrs = [getattr(mask_array, "attrs", {}) for mask_array in mask_arrays]
+    mask_dims = {attrs.get(_MASK_DIM_ATTR) for attrs in all_attrs}
+    if len(mask_dims) != 1:
+        return None
+
+    mask_dim = mask_dims.pop()
+    if mask_dim is None or any(_MASK_LABEL_ATTR not in attrs for attrs in all_attrs):
+        return None
+
+    # The labels are stored as pandas scalars, so pandas restores datetime and timedelta types.
+    return pd.Index([attrs[_MASK_LABEL_ATTR] for attrs in all_attrs], name=mask_dim)
+
+
 def _shape_mask_iterator(shapes, target, regular=True, **kwargs):
     """Iterate over shape mask methods."""
     import geopandas as gpd
@@ -194,7 +214,13 @@ def _shape_mask_iterator(shapes, target, regular=True, **kwargs):
         yield shape_da
 
 
-def shapes_to_masks(shapes: gpd.GeoDataFrame | list[gpd.GeoDataFrame], target, regular=True, **kwargs):
+def shapes_to_masks(
+    shapes: gpd.GeoDataFrame | list[gpd.GeoDataFrame],
+    target: xr.Dataset | xr.DataArray,
+    regular: bool = True,
+    mask_dim: str | None | T.Dict[str, T.Any] = None,
+    **kwargs,
+) -> list[xr.DataArray]:
     """Create a list of masked dataarrays, if possible use the shape_mask_iterator.
 
     Parameters
@@ -206,6 +232,11 @@ def shapes_to_masks(shapes: gpd.GeoDataFrame | list[gpd.GeoDataFrame], target, r
 
     regular :
         If True, data is on a regular grid so use rasterize method, if False use mask_contains_points
+    mask_dim :
+        Labels to attach to masks created from a GeoDataFrame. This follows the
+        same rules as :func:`reduce`: a column name uses that column's values,
+        otherwise the GeoDataFrame index is used. The labels are retained when
+        the masks are passed to :func:`reduce`.
     all_touched :
         If True, all pixels touched by geometries will be considered in,
         if False, only pixels whose center is within. Default is False.
@@ -222,14 +253,23 @@ def shapes_to_masks(shapes: gpd.GeoDataFrame | list[gpd.GeoDataFrame], target, r
     """
     import geopandas as gpd
 
+    mask_dim_index = None
     if isinstance(shapes, gpd.GeoDataFrame):
+        mask_dim_index = get_mask_dim_index(mask_dim, shapes)
         shapes = _geopandas_to_shape_list(shapes)
     if regular:
         mask_function = rasterize
     else:
         mask_function = mask_contains_points
 
-    return [mask_function([shape], target.coords, **kwargs) for shape in shapes]
+    masks = [mask_function([shape], target.coords, **kwargs) for shape in shapes]
+    if mask_dim_index is None:
+        return masks
+
+    return [
+        mask.assign_attrs({_MASK_DIM_ATTR: mask_dim_index.name, _MASK_LABEL_ATTR: label})
+        for mask, label in zip(masks, mask_dim_index)
+    ]
 
 
 def shapes_to_mask(shapes, target, regular=True, **kwargs):
@@ -285,7 +325,7 @@ def get_mask_dim_index(
             mask_dim_index = geodataframe.index.rename(mask_dim)
     elif isinstance(mask_dim, dict):
         assert len(mask_dim) == 1, "If provided as a dictionary, mask_dim should have only one key value pair"
-        _mask_dim, _mask_dim_values = mask_dim.items()
+        ((_mask_dim, _mask_dim_values),) = mask_dim.items()
         mask_dim_index = pd.Index(_mask_dim_values, name=_mask_dim)
     elif mask_dim is None:
         # Use the index of the data frame
@@ -565,10 +605,13 @@ def reduce(
     assert not (geodataframe is not None and mask_arrays is not None), (
         "Either a geodataframe or mask arrays must be provided, not both"
     )
+    _mask_arrays: list[xr.DataArray] | None
     if mask_arrays is not None:
-        _mask_arrays: list[xr.DataArray] | None = ensure_list(mask_arrays)
+        _mask_arrays = ensure_list(mask_arrays)
+        precomputed_mask_dim_index = _mask_arrays_dim_index(_mask_arrays)
     else:
         _mask_arrays = None
+        precomputed_mask_dim_index = None
 
     if isinstance(dataarray, xr.Dataset):
         return_as: str = kwargs.pop("return_as", "xarray")
@@ -576,7 +619,11 @@ def reduce(
             out_ds = xr.Dataset().assign_attrs(dataarray.attrs)
             for var in dataarray.data_vars:
                 out_da = _reduce_dataarray_as_xarray(
-                    dataarray[var], geodataframe=geodataframe, mask_arrays=_mask_arrays, **kwargs
+                    dataarray[var],
+                    geodataframe=geodataframe,
+                    mask_arrays=_mask_arrays,
+                    precomputed_mask_dim_index=precomputed_mask_dim_index,
+                    **kwargs,
                 )
                 out_ds[out_da.name] = out_da
             return out_ds
@@ -588,22 +635,35 @@ def reduce(
             else:
                 out = None
                 for var in dataarray.data_vars:
-                    _out = _reduce_dataarray_as_pandas(dataarray[var], mask_arrays=_mask_arrays, **kwargs)
+                    _out = _reduce_dataarray_as_pandas(
+                        dataarray[var],
+                        mask_arrays=_mask_arrays,
+                        precomputed_mask_dim_index=precomputed_mask_dim_index,
+                        **kwargs,
+                    )
                     if out is None:
                         out = _out
                     else:
-                        out = pd.merge(out, _out)
+                        # Each variable is a column on the same (mask label, coordinate) index.
+                        out = out.join(_out)
             return out
         else:
             raise TypeError("Return as type not recognised or incompatible with inputs")
     else:
-        return _reduce_dataarray_as_xarray(dataarray, geodataframe=geodataframe, mask_arrays=_mask_arrays, **kwargs)
+        return _reduce_dataarray_as_xarray(
+            dataarray,
+            geodataframe=geodataframe,
+            mask_arrays=_mask_arrays,
+            precomputed_mask_dim_index=precomputed_mask_dim_index,
+            **kwargs,
+        )
 
 
 def _reduce_dataarray_as_xarray(
     dataarray: xr.DataArray,
     geodataframe: gpd.GeoDataFrame | None = None,
     mask_arrays: list[xr.DataArray] | None = None,
+    precomputed_mask_dim_index: pd.Index | None = None,
     how: T.Callable | str = "mean",
     weights: None | str | ndarray = None,
     lat_key: str | None = None,
@@ -758,9 +818,12 @@ def _reduce_dataarray_as_xarray(
 
     # If no geodataframe, there is just one reduced array
     if geodataframe is not None:
-        mask_dim_index = get_mask_dim_index(mask_dim, geodataframe)
-        out_xr = xr.concat(reduced_list, dim=mask_dim_index.name)
-        out_xr = out_xr.assign_coords({mask_dim_index.name: mask_dim_index})
+        geometry_mask_dim_index = get_mask_dim_index(mask_dim, geodataframe)
+        out_xr = xr.concat(reduced_list, dim=geometry_mask_dim_index.name)
+        out_xr = out_xr.assign_coords({geometry_mask_dim_index.name: geometry_mask_dim_index})
+    elif precomputed_mask_dim_index is not None:
+        out_xr = xr.concat(reduced_list, dim=precomputed_mask_dim_index.name)
+        out_xr = out_xr.assign_coords({precomputed_mask_dim_index.name: precomputed_mask_dim_index})
     elif mask_dim is None and len(reduced_list) == 1:
         out_xr = reduced_list[0]
     else:
@@ -771,7 +834,7 @@ def _reduce_dataarray_as_xarray(
     if geodataframe is not None:
         if return_geometry_as_coord:
             out_xr = out_xr.assign_coords(
-                **{"geometry": (mask_dim_index.name, [_g for _g in geodataframe["geometry"]])}
+                **{"geometry": (geometry_mask_dim_index.name, [_g for _g in geodataframe["geometry"]])}
             )
         out_xr = out_xr.assign_attrs({**geodataframe.attrs, **extra_out_attrs})
 
@@ -810,7 +873,11 @@ def _reduce_dataarray_as_pandas(
     reduce_attrs = {f"{dataarray.name}": dataarray.attrs, f"{out_xr.name}": out_xr.attrs}
 
     if geodataframe is None:
-        mask_dim = kwargs.get("mask_dim", "index")
+        precomputed_mask_dim_index = kwargs.get("precomputed_mask_dim_index")
+        if precomputed_mask_dim_index is not None:
+            mask_dim = precomputed_mask_dim_index.name
+        else:
+            mask_dim = kwargs.get("mask_dim", "index")
         if mask_dim not in out_xr.dims:
             out_xr = xr.concat([out_xr], dim=mask_dim)
         # If no geodataframe, then just convert xarray to dataframe
