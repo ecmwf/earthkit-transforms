@@ -195,6 +195,57 @@ def test_resample_dataset_how_label():
     assert np.allclose(result["test_sum"].values, [3.0, 7.0])
 
 
+@pytest.mark.parametrize("as_dataset", [False, True])
+def test_weighted_rolling_how_label(as_dataset):
+    dataarray = create_time_dataarray()
+    data = dataarray.to_dataset() if as_dataset else dataarray
+    weights = xr.ones_like(dataarray)
+
+    result = rolling_reduce(data, time=2, chunk=False, weights=weights, how_label="mean")
+    result = result["test_mean"] if as_dataset else result
+    assert result.name == "test_mean"
+    np.testing.assert_allclose(result.values, [np.nan, 1.5, 2.5, 3.5], equal_nan=True)
+
+
+@pytest.mark.parametrize("as_dataset", [False, True])
+@pytest.mark.parametrize("method", ["rolling", "resample"])
+def test_weighted_mean_zero_total_weights(as_dataset, method):
+    dataarray = create_time_dataarray()
+    data = dataarray.to_dataset() if as_dataset else dataarray
+    weights = xr.DataArray([1.0, -1.0, 1.0, 1.0], dims="time", coords={"time": dataarray.time})
+
+    if method == "rolling":
+        result = rolling_reduce(data, time=2, chunk=False, weights=weights)
+        result = result["test"] if as_dataset else result
+        np.testing.assert_allclose(result.values, [np.nan, np.nan, np.nan, 3.5], equal_nan=True)
+    else:
+        result = resample(data, frequency="2D", weights=weights)
+        result = result["test"] if as_dataset else result
+        np.testing.assert_allclose(result.values, [np.nan, 3.5], equal_nan=True)
+
+
+@pytest.mark.parametrize("as_dataset", [False, True])
+@pytest.mark.parametrize("skipna, expected", [(False, np.nan), (True, 1.0)])
+def test_weighted_resample_how_kwargs_override_skipna(as_dataset, skipna, expected):
+    dataarray = create_time_dataarray()
+    dataarray[1] = np.nan
+    data = dataarray.to_dataset() if as_dataset else dataarray
+    weights = xr.ones_like(dataarray)
+
+    result = resample(data, frequency="2D", weights=weights, skipna=not skipna, how_kwargs={"skipna": skipna})
+    result = result["test"] if as_dataset else result
+    np.testing.assert_allclose(result.values, [expected, 3.5], equal_nan=True)
+
+
+def test_weighted_resample_forwards_other_how_kwargs():
+    dataarray = create_time_dataarray()
+    result = resample(
+        dataarray, frequency="2D", weights=xr.ones_like(dataarray), how_label="mean", how_kwargs={"min_count": 3}
+    )
+    assert result.name == "test_mean"
+    assert result.isnull().all()
+
+
 def test_resample_extra_reduce_dims():
     time = pd.date_range("2024-01-01", periods=4, freq="D")
     dataarray = xr.DataArray(

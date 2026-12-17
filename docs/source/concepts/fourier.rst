@@ -57,10 +57,11 @@ Reading the results
 
 A few behaviours are shared by every transform and are worth knowing before reading the results.
 
-Applying a transform moves the transformed dimension to the **end** of the result, so a
-``(time, location)`` input comes back as ``(location, frequency)``. When the input is a
-``Dataset``, any variable that does not have the transformed dimension — a land-sea mask or an
-orography field, say — is **passed through untransformed** rather than causing an error.
+A transform replaces the transformed dimension in place, so the **dimension order of the input is
+maintained**: a ``(time, location)`` input comes back as ``(frequency, location)`` and an inverse
+transform restores ``(time, location)``. When the input is a ``Dataset``, any variable that does
+not have the transformed dimension — a land-sea mask or an orography field, say — is
+**passed through untransformed** rather than causing an error.
 
 The frequency coordinate is built from the sample spacing of the transformed dimension. That
 spacing is in **seconds — and the frequencies therefore in Hz — only when it is inferred from a
@@ -109,6 +110,24 @@ trend or a non-integer number of cycles leaks energy across neighbouring frequen
 the mean (or a linear trend) before transforming, and applying a window function such as a Hann
 window to taper the ends of the record, both reduce this leakage at the cost of some frequency
 resolution.
+
+.. _fourier-lowpass:
+
+Low-pass filtering
+^^^^^^^^^^^^^^^^^^
+
+`lowpass` removes the variations faster than a cut-off frequency along a dimension. It is an ideal
+filter: the data is transformed with `rfft`, every term above the cut-off is set to zero and the
+rest is transformed back. Like the FFT, it treats the data as periodic along that dimension, which
+suits a daily climatology, whose last day is followed by its first. For example, to smooth a daily
+climatology of 365 values by keeping the variations of up to 12 cycles per year, which is what
+``cdo lowpass,12`` does::
+
+   smooth = ekt.fourier.lowpass(climatology, dim="dayofyear", cutoff=12, sample_spacing=1 / 365)
+
+The cut-off is in the units of the frequency coordinate that `rfft` builds, here cycles per year
+because the sample spacing is given in years. `temporal.lowpass` does the same along the time
+dimension.
 
 API reference
 ^^^^^^^^^^^^^
@@ -184,4 +203,9 @@ The full signatures are documented in the API reference,
 .. dropdown:: Show API documentation for ``ifftshift``
 
    .. autofunction:: earthkit.transforms.fourier.ifftshift
+      :no-index:
+
+.. dropdown:: Show API documentation for ``lowpass``
+
+   .. autofunction:: earthkit.transforms.fourier.lowpass
       :no-index:

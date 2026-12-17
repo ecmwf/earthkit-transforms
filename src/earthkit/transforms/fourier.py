@@ -22,6 +22,7 @@ the Python array API standard
 - n-dimensional transforms: :func:`fftn`, :func:`ifftn`, :func:`rfftn`, :func:`irfftn`
 - sample-frequency helpers: :func:`fftfreq`, :func:`rfftfreq`
 - spectrum shifts: :func:`fftshift`, :func:`ifftshift`
+- filters built on those transforms: :func:`lowpass`
 
 The transforms are computed using the ``fft`` extension of the array namespace of the input
 data, so they run on the native backend of the data (e.g. NumPy or a GPU-backed array
@@ -221,6 +222,31 @@ def _resolve_per_dim(value: T.Any, dims: list[str]) -> list:
     return value
 
 
+def _transpose_like(
+    result: xr.Dataset | xr.DataArray,
+    source: xr.Dataset | xr.DataArray,
+    renames: T.Mapping[str, str],
+) -> xr.Dataset | xr.DataArray:
+    """Give each variable of ``result`` the dimension order of the matching variable of ``source``.
+
+    ``xr.apply_ufunc`` moves the core dimensions to the end of the result. This puts each transformed
+    dimension back where it was in the input, under its new name where it was renamed
+    (``renames`` maps the input dimension to the output dimension). The reordering is a transpose,
+    so the data is not copied; it only restores the memory layout of the input.
+    """
+
+    def _reorder(array: xr.DataArray, source_dims: tuple[T.Hashable, ...]) -> xr.DataArray:
+        order = tuple(renames.get(str(d), d) for d in source_dims)
+        # Variables passed through untransformed keep their dimensions, anything else is left alone
+        if len(order) != array.ndim or set(order) != set(array.dims):
+            return array
+        return array.transpose(*order)
+
+    if isinstance(result, xr.Dataset):
+        return result.assign({name: _reorder(result[name], source[name].dims) for name in result.data_vars})
+    return _reorder(result, tuple(source.dims))
+
+
 def _forward_1d(
     dataarray: xr.Dataset | xr.DataArray,
     dim: str,
@@ -255,6 +281,7 @@ def _forward_1d(
         dask="allowed",
         on_missing_core_dim="copy",
     )
+    result = _transpose_like(result, dataarray, {dim: freq_dim})
     result = result.assign_coords({freq_dim: freqs})
     result[freq_dim].attrs.update(_frequency_attrs(dim, n_in, spacing_units))
     return result
@@ -301,6 +328,7 @@ def _inverse_1d(
         dask="allowed",
         on_missing_core_dim="copy",
     )
+    result = _transpose_like(result, dataarray, {dim: output_dim})
     if output_coord is not None:
         result = result.assign_coords({output_dim: output_coord})
     return result
@@ -352,6 +380,7 @@ def _forward_nd(
         dask="allowed",
         on_missing_core_dim="copy",
     )
+    result = _transpose_like(result, dataarray, dict(zip(dims, out_dims)))
     for out_dim, freq, src_dim, src_size, units in zip(out_dims, freqs, dims, s_list, spacing_units):
         result = result.assign_coords({out_dim: freq})
         result[out_dim].attrs.update(_frequency_attrs(src_dim, src_size, units))
@@ -412,6 +441,7 @@ def _inverse_nd(
         dask="allowed",
         on_missing_core_dim="copy",
     )
+    result = _transpose_like(result, dataarray, dict(zip(dims, out_dims)))
     if output_coords is not None:
         result = result.assign_coords({k: v for k, v in output_coords.items() if k in out_dims})
     return result
@@ -468,8 +498,7 @@ def fft(
 
     Notes
     -----
-    Variables of a Dataset that do not have ``dim`` are passed through untransformed. The
-    transformed dimension becomes the last dimension of the result.
+    Variables of a Dataset that do not have ``dim`` are passed through untransformed.
 
     """
     return _forward_1d(dataarray, dim, "fft", "fftfreq", n, freq_dim, sample_spacing, sample_spacing_units, norm, xp)
@@ -1053,3 +1082,73 @@ def ifftshift(
     # Integer indexers are built with numpy and applied host-side via .isel(); the backend gathers the data.
     indexers = {d: np.fft.ifftshift(np.arange(int(dataarray.sizes[d]))) for d in dims}
     return dataarray.isel(indexers)
+
+
+# ------------------------------------------------------------------------------------------
+# Filters
+# ------------------------------------------------------------------------------------------
+def lowpass(
+    dataarray: xr.Dataset | xr.DataArray,
+    dim: str,
+    cutoff: float,
+    sample_spacing: float | None = None,
+    xp: T.Any = None,
+) -> xr.Dataset | xr.DataArray:
+    """Remove the variations faster than a cut-off frequency along a dimension.
+
+    This is an ideal low-pass filter: the data is transformed with a real FFT along ``dim``,
+    every term with a frequency above ``cutoff`` is set to zero and the rest is transformed
+    back. The data is treated as periodic along ``dim``, which suits a daily climatology,
+    whose last day is followed by its first. It must be regularly spaced; a missing value
+    makes the whole series along ``dim`` missing.
+
+    Parameters
+    ----------
+    dataarray : xarray.Dataset or xarray.DataArray
+        Real-valued data object to filter.
+    dim : str
+        Name of the dimension along which to filter.
+    cutoff : float
+        Highest frequency to keep, in the units of the frequency coordinate that :func:`rfft`
+        builds: Hz for a datetime coordinate, otherwise the reciprocal of the units of the
+        coordinate or of ``sample_spacing``.
+    sample_spacing : float, optional
+        Spacing between samples along ``dim``. If not provided it is inferred from the
+        coordinate values of ``dim``, as in :func:`rfft`. For example, a daily climatology of 365
+        values has a spacing of ``1 / 365`` years, with which ``cutoff=12`` keeps the variations
+        of up to 12 cycles per year.
+    xp : module, optional
+        The array namespace to use. If None, it is inferred from each array as it is transformed.
+
+    Returns
+    -------
+    xarray.Dataset or xarray.DataArray
+        The filtered data, with the dimensions, coordinates and attributes of the input.
+
+    Notes
+    -----
+    Variables of a Dataset that do not have ``dim`` are passed through unfiltered.
+
+    """
+    if dim not in dataarray.dims:
+        raise ValueError(f"Dimension '{dim}' not found in data object dimensions: {list(dataarray.dims)}")
+    if isinstance(dataarray, xr.Dataset):
+        return dataarray.map(
+            lambda variable: lowpass(variable, dim, cutoff, sample_spacing, xp) if dim in variable.dims else variable,
+            keep_attrs=True,
+        ).assign_coords(dataarray.coords)
+
+    size = int(dataarray.sizes[dim])
+    spacing, _ = _resolve_spacing(dataarray, dim, sample_spacing, None)
+    # The tolerance keeps a term whose frequency is the cut-off but for a rounding error.
+    keep = np.fft.rfftfreq(size, d=spacing) <= cutoff * (1 + 1e-9)
+
+    def _apply(array):
+        namespace = _resolve_xp(xp, array)
+        spectrum = namespace.fft.rfft(array, axis=-1)
+        return namespace.fft.irfft(namespace.where(namespace.asarray(keep), spectrum, 0), n=size, axis=-1)
+
+    result = xr.apply_ufunc(
+        _apply, dataarray, input_core_dims=[[dim]], output_core_dims=[[dim]], dask="allowed", keep_attrs=True
+    )
+    return result.transpose(*dataarray.dims)

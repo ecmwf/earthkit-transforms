@@ -205,7 +205,7 @@ def fft(
     Notes
     -----
     Variables of a Dataset that do not have the time dimension are passed through
-    untransformed. The time dimension becomes the last dimension of the result.
+    untransformed.
 
     """
     result = fourier.fft(
@@ -638,3 +638,47 @@ def ifftshift(
 
     """
     return fourier.ifftshift(dataarray, dim=freq_dim)
+
+
+@format_handler()
+@_tools.time_dim_decorator
+def lowpass(
+    dataarray: xr.Dataset | xr.DataArray,
+    cutoff: float,
+    time_dim: str | None = None,
+    sample_spacing: float | None = None,
+    xp: T.Any = None,
+) -> xr.Dataset | xr.DataArray:
+    """Remove the variations faster than a cut-off frequency along the time dimension.
+
+    This is a convenience wrapper around :func:`earthkit.transforms.fourier.lowpass` which detects
+    the time dimension automatically from the metadata of the data object. The data is treated as
+    periodic in time, which suits a daily climatology, whose last day is followed by its first.
+
+    Parameters
+    ----------
+    dataarray : xarray.Dataset or xarray.DataArray
+        Real-valued data object to filter.
+    cutoff : float
+        Highest frequency to keep, in the units of the frequency coordinate that :func:`rfft`
+        builds: Hz for a datetime coordinate, otherwise the reciprocal of the units of the
+        coordinate or of ``sample_spacing``.
+    time_dim : str, optional
+        Name of the time dimension, or coordinate, in the xarray object to use for the
+        calculation. Default behaviour is to deduce the time dimension from the
+        attributes of the coordinates, then fall back to ``"time"``.
+    sample_spacing : float, optional
+        Spacing between samples along the time dimension. If not provided it is inferred from
+        the time coordinate values, as in :func:`rfft`. For example, a daily climatology of 365
+        values has a spacing of ``1 / 365`` years, with which ``cutoff=12`` keeps the variations
+        of up to 12 cycles per year.
+    xp : module, optional
+        The array namespace to use. If None, it is inferred from the data object.
+
+    Returns
+    -------
+    xarray.Dataset or xarray.DataArray
+        The filtered data, with the dimensions, coordinates and attributes of the input.
+
+    """
+    return fourier.lowpass(dataarray, dim=time_dim, cutoff=cutoff, sample_spacing=sample_spacing, xp=xp)

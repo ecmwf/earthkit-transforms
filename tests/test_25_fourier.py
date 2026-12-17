@@ -572,3 +572,161 @@ def test_fft_irregular_spacing_warning_reports_the_spread(caplog):
         _fourier.fft(da, dim="x")
     message = next(r.message for r in caplog.records if "not regularly spaced" in r.message)
     assert "varies between 1 and 2" in message
+
+
+# --- lowpass -------------------------------------------------------------------------------
+
+
+def _cycles_per_year(cycles, amplitude):
+    return amplitude * np.cos(2 * np.pi * cycles * np.arange(365) / 365 + 0.3)
+
+
+def _daily_climatology():
+    """A daily climatology of 365 values and the part of it that varies at most 12 times a year."""
+    slow = 280 + _cycles_per_year(1, 10) + _cycles_per_year(12, 2)
+    values = slow + _cycles_per_year(13, 3) + _cycles_per_year(40, 1)
+    climatology = xr.DataArray(
+        values, dims="dayofyear", coords={"dayofyear": np.arange(1, 366)}, name="t2m", attrs={"units": "K"}
+    )
+    return climatology, slow
+
+
+def test_lowpass_keeps_cycles_up_to_the_cutoff_and_removes_faster_ones():
+    climatology, slow = _daily_climatology()
+    result = _fourier.lowpass(climatology, "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    np.testing.assert_allclose(result.values, slow, atol=1e-9)
+    assert result.name == "t2m"
+    assert result.attrs == {"units": "K"}
+    xr.testing.assert_equal(result["dayofyear"], climatology["dayofyear"])
+
+
+def test_lowpass_cutoff_defaults_to_the_units_of_the_coordinate():
+    climatology, slow = _daily_climatology()
+    # The coordinate counts days, so the cut-off is in cycles per day
+    result = _fourier.lowpass(climatology, "dayofyear", cutoff=12 / 365)
+    np.testing.assert_allclose(result.values, slow, atol=1e-9)
+
+
+def test_lowpass_keeps_dimension_order_and_passes_static_variables_through():
+    climatology, slow = _daily_climatology()
+    scale = xr.DataArray([1.0, 2.0], dims="lat", coords={"lat": [10.0, 20.0]})
+    ds = xr.Dataset({"t2m": (climatology * scale).transpose("dayofyear", "lat"), "mask": ("lat", [1, 0])})
+    result = _fourier.lowpass(ds, "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    assert result["t2m"].dims == ("dayofyear", "lat")
+    np.testing.assert_allclose(result["t2m"].sel(lat=20.0).values, 2 * slow, atol=1e-9)
+    xr.testing.assert_identical(result["mask"], ds["mask"])
+
+
+@pytest.mark.parametrize("with_data", [True, False])
+def test_lowpass_preserves_independent_dataset_coordinates(with_data):
+    climatology, slow = _daily_climatology()
+    ds = xr.Dataset(
+        {"t2m": climatology} if with_data else {},
+        coords={
+            "dayofyear": climatology["dayofyear"],
+            "station": xr.DataArray(["a", "b"], dims="station", attrs={"long_name": "station name"}),
+            "elevation": ("station", [100, 200]),
+        },
+        attrs={"source": "test"},
+    )
+    result = _fourier.lowpass(ds, "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    xr.testing.assert_identical(result.coords.to_dataset(), ds.coords.to_dataset())
+    assert result.sizes == ds.sizes
+    assert result.attrs == ds.attrs
+    if with_data:
+        np.testing.assert_allclose(result["t2m"].values, slow, atol=1e-9)
+
+
+def test_temporal_lowpass_filters_along_time_with_a_cutoff_in_hz():
+    days = np.arange(730)
+    annual = np.cos(2 * np.pi * days / 365)
+    time = pd.date_range("2021-01-01", periods=730, freq="D")
+    da = xr.DataArray(annual + 0.5 * np.cos(2 * np.pi * days / 5), dims="time", coords={"time": time})
+    # Keep the variations slower than one cycle in 30 days
+    result = ekt.temporal.lowpass(da, cutoff=1 / (30 * 86400))
+    np.testing.assert_allclose(result.values, annual, atol=1e-9)
+    xr.testing.assert_equal(result["time"], da["time"])
+
+
+# ------------------------------------------------------------------------------------------
+# The dimension order of the input is maintained by every transform
+# ------------------------------------------------------------------------------------------
+def _cube(dims=("a", "t", "b"), shape=(4, 16, 5)):
+    rng = np.random.default_rng(1)
+    coords = {d: np.arange(n) * 1.0 for d, n in zip(dims, shape)}
+    return xr.DataArray(rng.standard_normal(shape), coords=coords, dims=dims, name="cube")
+
+
+@pytest.mark.parametrize("dim", ["a", "t", "b"])
+@pytest.mark.parametrize("func", ["fft", "rfft", "ihfft"])
+def test_forward_transforms_keep_dim_order(dim, func):
+    da = _cube()
+    result = getattr(_fourier, func)(da, dim=dim)
+    assert result.dims == tuple("frequency" if d == dim else d for d in da.dims)
+    # same values as the transform of a copy with the dimension moved last
+    expected = getattr(_fourier, func)(da.transpose(..., dim), dim=dim)
+    np.testing.assert_allclose(result.transpose(*expected.dims).values, expected.values)
+    np.testing.assert_allclose(result["frequency"].values, expected["frequency"].values)
+
+
+@pytest.mark.parametrize("dim", ["a", "t", "b"])
+@pytest.mark.parametrize(("forward", "inverse"), [("fft", "ifft"), ("rfft", "irfft"), ("ihfft", "hfft")])
+def test_inverse_transforms_keep_dim_order_and_roundtrip(dim, forward, inverse):
+    da = _cube()
+    spectrum = getattr(_fourier, forward)(da, dim=dim)
+    restored = getattr(_fourier, inverse)(spectrum, dim="frequency")
+    assert restored.dims == da.dims
+    np.testing.assert_allclose(np.real(restored.values), da.values, atol=1e-9)
+
+
+def test_keeps_dim_order_with_custom_output_dim_name():
+    da = _cube()
+    assert _fourier.fft(da, dim="t", freq_dim="freq").dims == ("a", "freq", "b")
+    assert _fourier.ifft(_fourier.fft(da, dim="t"), dim="frequency", output_dim="tau").dims == ("a", "tau", "b")
+
+
+@pytest.mark.parametrize("func", ["fftn", "rfftn"])
+@pytest.mark.parametrize("dims", [["a", "t"], ["t", "b"], ["a", "b"], ["b", "a"]])
+def test_nd_transforms_keep_dim_order(func, dims):
+    da = _cube()
+    result = getattr(_fourier, func)(da, dims=dims)
+    renamed = {d: f"{d}_frequency" for d in dims}
+    assert result.dims == tuple(renamed.get(d, d) for d in da.dims)
+    expected = getattr(_fourier, func)(da.transpose(..., *dims), dims=dims)
+    np.testing.assert_allclose(result.transpose(*expected.dims).values, expected.values)
+
+
+@pytest.mark.parametrize(("forward", "inverse"), [("fftn", "ifftn"), ("rfftn", "irfftn")])
+def test_nd_inverse_keeps_dim_order_and_roundtrips(forward, inverse):
+    da = _cube()
+    spectrum = getattr(_fourier, forward)(da, dims=["a", "t"])
+    restored = getattr(_fourier, inverse)(spectrum, dims=["a_frequency", "t_frequency"])
+    assert restored.dims == da.dims
+    np.testing.assert_allclose(np.real(restored.values), da.values, atol=1e-9)
+
+
+def test_dataset_variables_each_keep_their_own_dim_order():
+    first = _cube(("a", "t", "b"))
+    second = _cube(("b", "t"), (5, 16))
+    static = xr.DataArray([0.0, 1.0], dims=("location",), name="lsm")
+    result = _fourier.fft(xr.Dataset({"first": first, "second": second, "lsm": static}), dim="t")
+    assert result["first"].dims == ("a", "frequency", "b")
+    assert result["second"].dims == ("b", "frequency")
+    assert result["lsm"].dims == ("location",)
+
+
+def test_temporal_fft_keeps_dim_order():
+    times = pd.date_range("2000-01-01", periods=48, freq="h")
+    da = xr.DataArray(np.ones((3, 48, 2)), coords={"time": times}, dims=("lat", "time", "lon"))
+    assert ekt.temporal.fft(da).dims == ("lat", "frequency", "lon")
+    assert ekt.temporal.fft(da)["period"].dims == ("frequency",)
+
+
+def test_dim_order_kept_under_dask_without_copying_data():
+    pytest.importorskip("dask")
+    da = _cube(shape=(4, 16, 5)).chunk({"a": 2, "t": -1, "b": 5})
+    result = _fourier.fft(da, dim="t")
+    assert result.dims == ("a", "frequency", "b")
+    assert result.chunks[1] == (16,)
+    assert result.chunks[0] == (2, 2)
+    np.testing.assert_allclose(result.compute().values, _fourier.fft(da.compute(), dim="t").values)
