@@ -173,7 +173,7 @@ def time_dim_decorator(func):
 GROUPBY_KWARGS = ["frequency", "bin_widths"]
 
 _INVALID_CLIMATOLOGY_FREQUENCIES = ["day"]
-VALID_CLIMATOLOGY_FREQUENCIES = ["dayofyear", "calendarday", "week", "weekofyear", "month"]
+VALID_CLIMATOLOGY_FREQUENCIES = ["dayofyear", "calendarday", "week", "weekofyear", "month", "season"]
 
 #: The number of days before each month of a leap year
 _DAYS_BEFORE_MONTH = np.array([0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335])
