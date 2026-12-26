@@ -1112,3 +1112,28 @@ def test_reduce_dataset_with_area():
     result = spatial.reduce(ds, area=area, how="mean")
     assert isinstance(result, xr.Dataset)
     assert "var" in result
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_reduce_dataarray_as_pandas_with_area(compact):
+    data = SAMPLE_ARRAY.rename("temperature")
+    result = spatial.reduce(data, area=_AREA_FULL, return_as="pandas", compact=compact)
+    expected = spatial.reduce(data.to_dataset(), area=_AREA_FULL, return_as="pandas", compact=compact)
+    pd.testing.assert_frame_equal(result, expected)
+    assert result.attrs == expected.attrs
+
+
+def test_reduce_dataarray_return_as_with_masks():
+    data = SAMPLE_ARRAY.rename("temperature")
+    masks = [data == 1, data > 1]
+    result = spatial.reduce(data, mask_arrays=masks, return_as="pandas")
+    assert isinstance(result, pd.DataFrame)
+    np.testing.assert_allclose(result["temperature"], [1.0, 2.5])
+
+    explicit = spatial.reduce(data, mask_arrays=masks, return_as="xarray")
+    xr.testing.assert_identical(explicit, spatial.reduce(data, mask_arrays=masks))
+
+
+def test_reduce_dataarray_invalid_output():
+    with pytest.raises(TypeError, match="Return as type not recognised"):
+        spatial.reduce(SAMPLE_ARRAY, return_as="invalid")
