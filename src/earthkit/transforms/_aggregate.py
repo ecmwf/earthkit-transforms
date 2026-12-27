@@ -20,6 +20,15 @@ from numpy import ndarray as Array
 
 from earthkit.transforms import _tools
 
+_RESAMPLE_CELL_METHODS = {
+    "min": "minimum",
+    "max": "maximum",
+    "mean": "mean",
+    "sum": "sum",
+    "median": "median",
+    "std": "standard_deviation",
+}
+
 
 def how_label_rename(
     dataarray: xr.Dataset | xr.DataArray,
@@ -383,6 +392,20 @@ def resample(
     else:
         _resample = dataarray.resample(skipna=skipna, **kwargs)
         result = _resample.__getattribute__(how)(*how_args, dim=reduce_dims, **how_kwargs)
+
+    # Resampling point observations changes what each time cell represents.
+    # Leave compound CF descriptions and explicitly dropped attributes alone.
+    method = _RESAMPLE_CELL_METHODS.get(how)
+    if method is not None:
+        variables = (
+            [result]
+            if isinstance(result, xr.DataArray)
+            else [result[name] for name in result.data_vars if time_dim in dataarray[name].dims]
+        )
+        for var in variables:
+            current = var.attrs.get("cell_methods")
+            if isinstance(current, str) and current.split() == [f"{time_dim}:", "point"]:
+                var.attrs["cell_methods"] = f"{time_dim}: {method}"
 
     result = how_label_rename(result, how_label=how_label)
 

@@ -186,6 +186,51 @@ def test_resample_dataarray_mean_2d():
     assert np.allclose(result.values, [1.5, 3.5])
 
 
+@pytest.mark.parametrize(
+    "how,method",
+    [
+        ("min", "minimum"),
+        ("max", "maximum"),
+        ("mean", "mean"),
+        ("sum", "sum"),
+        ("median", "median"),
+        ("std", "standard_deviation"),
+    ],
+)
+def test_resample_point_cell_method(how, method):
+    data = create_time_dataarray().assign_attrs(cell_methods="time: point", units="K")
+    result = resample(data, frequency="2D", how=how)
+
+    assert result.attrs == {"cell_methods": f"time: {method}", "units": "K"}
+    assert data.attrs["cell_methods"] == "time: point"
+
+
+def test_resample_dataset_cell_methods():
+    data = create_time_dataarray().rename(time="valid_time")
+    ds = xr.Dataset(
+        {
+            "tas": data.assign_attrs(cell_methods="valid_time: point"),
+            "wind": data.assign_attrs(cell_methods="area: mean"),
+            "pressure": data,
+            "height": xr.DataArray(2.0, attrs={"cell_methods": "valid_time: point"}),
+        }
+    )
+    result = resample(ds, frequency="2D", time_dim="valid_time", how="min", how_label="min")
+
+    assert result.tas_min.attrs["cell_methods"] == "valid_time: minimum"
+    assert result.wind_min.attrs["cell_methods"] == "area: mean"
+    assert "cell_methods" not in result.pressure_min.attrs
+    assert result.height_min.attrs["cell_methods"] == "valid_time: point"
+    assert "cell_methods" not in result.attrs
+    assert ds.tas.attrs["cell_methods"] == "valid_time: point"
+
+
+def test_resample_respects_dropped_attrs():
+    data = create_time_dataarray().assign_attrs(cell_methods="time: point")
+    result = resample(data, frequency="2D", how="max", how_kwargs={"keep_attrs": False})
+    assert "cell_methods" not in result.attrs
+
+
 def test_resample_dataset_how_label():
     dataarray = create_time_dataarray()
     dataset = xr.Dataset({"test": dataarray})
