@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -238,3 +241,61 @@ def test_select_area_unstructured_grid():
     )
     with pytest.raises(NotImplementedError):
         select_area(data, [90, 0, -90, 10], lat_key="latitude", lon_key="longitude")
+
+
+@pytest.mark.parametrize(
+    "west, east, grid_west, grid_east, expected",
+    [
+        # Inside the grid: unmoved only
+        (20, 40, -2.5, 357.5, [0.0]),
+        # West of Greenwich on a 0..360 grid: moved east only
+        (-70, -40, -2.5, 357.5, [360.0]),
+        # Across Greenwich on a 0..360 grid: both
+        (-10, 10, -2.5, 357.5, [0.0, 360.0]),
+        # On a grid that holds the meridian twice, 0 and 360: both copies
+        (-1, 1, -2.5, 362.5, [0.0, 360.0]),
+        (359, 361, -2.5, 362.5, [-360.0, 0.0]),
+        # 0..360 geometry on a -180..180 grid
+        (290, 320, -182.5, 177.5, [-360.0]),
+        # The whole globe in the other convention
+        (-180, 180, -2.5, 357.5, [0.0, 360.0]),
+        # Far away in longitude: moved by more than one turn
+        (-750, -720, -2.5, 357.5, [720.0, 1080.0]),
+        # Touching the edge of the grid counts as overlapping
+        (357.5, 360, -2.5, 357.5, [-360.0, 0.0]),
+        # No copy overlaps a regional grid
+        (100, 120, -20, 40, []),
+    ],
+)
+def test_longitude_shifts(west, east, grid_west, grid_east, expected):
+    from earthkit.transforms.spatial._tools import _longitude_shifts
+
+    assert _longitude_shifts(west, east, grid_west, grid_east) == expected
+
+
+def test_roll_longitudes_rotation_uses_roll(monkeypatch):
+    """Rotations, the usual case for global grids, are done with xarray's roll rather than by indexing."""
+    calls = []
+    original_roll = xr.Dataset.roll
+
+    def spy(self, *args, **kwargs):
+        calls.append(kwargs.get("shifts", args[0] if args else None))
+        return original_roll(self, *args, **kwargs)
+
+    monkeypatch.setattr(xr.Dataset, "roll", spy)
+    roll_longitudes(GLOBAL_0_360, -180)
+    assert calls == [{"longitude": -18}]
+
+
+def test_import_without_geopandas():
+    """The longitude tools work with the core installation, which does not include geopandas."""
+    code = (
+        "import sys; sys.modules['geopandas'] = None\n"
+        "import numpy as np, xarray as xr\n"
+        "from earthkit.transforms.spatial import roll_longitudes, select_area\n"
+        "ds = xr.Dataset(coords={'latitude': [0.0], 'longitude': np.arange(0.0, 360.0, 10.0)})\n"
+        "assert list(select_area(ds, [10, -20, -10, 20]).longitude.values) == [340, 350, 0, 10, 20]\n"
+        "assert roll_longitudes(ds, -180).longitude.values[0] == 180\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

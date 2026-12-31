@@ -1112,3 +1112,434 @@ def test_reduce_dataset_with_area():
     result = spatial.reduce(ds, area=area, how="mean")
     assert isinstance(result, xr.Dataset)
     assert "var" in result
+
+
+# ---------------------------------------------------------------------------
+# Longitude conventions (GH issue #133): geometries are usually in -180..180, while GRIB on regular
+# grids from MARS and the CDS is in 0..360. No network required.
+# ---------------------------------------------------------------------------
+
+# Box edges are halfway between the points of the 5 degree test grid, so that no point is on an edge
+LON_CONVENTION_SHAPES = gpd.GeoDataFrame(
+    {"id": ["west", "straddle_greenwich", "east", "west_as_0_360", "pacific_as_0_360"]},
+    geometry=[
+        Polygon.from_bounds(-72.5, -32.5, -37.5, 2.5),  # South America, in -180..180
+        Polygon.from_bounds(-12.5, 37.5, 12.5, 62.5),  # crosses Greenwich
+        Polygon.from_bounds(17.5, -32.5, 52.5, 2.5),  # east of Greenwich
+        Polygon.from_bounds(287.5, -32.5, 322.5, 2.5),  # the same place as "west", in 0..360
+        Polygon.from_bounds(197.5, -2.5, 232.5, 32.5),  # west of the anti-meridian, in 0..360
+    ],
+    crs="EPSG:4326",
+)
+# Points of the 5 degree test grid inside each box
+LON_CONVENTION_COUNTS = [49, 25, 49, 49, 49]
+
+
+def _longitude_convention_data():
+    """The same random field on a 5 degree grid, with longitudes in 0..360 and in -180..180."""
+    rng = np.random.default_rng(133)
+    lat = np.arange(60.0, -61.0, -5.0)
+    lon = np.arange(0.0, 360.0, 5.0)
+    da_0_360 = xr.DataArray(
+        rng.random((lat.size, lon.size)), dims=["latitude", "longitude"], coords={"latitude": lat, "longitude": lon}
+    )
+    return da_0_360, _to_180(da_0_360)
+
+
+def _to_180(data):
+    return data.assign_coords(longitude=((data.longitude + 180) % 360) - 180).sortby("longitude")
+
+
+def _repeated_meridian_data(latitudes=np.arange(60.0, -61.0, -5.0)):
+    """A grid with longitudes from 0 to 360 inclusive, so that it holds the Greenwich meridian twice."""
+    return xr.DataArray(
+        np.ones((len(latitudes), 73)),
+        dims=["latitude", "longitude"],
+        coords={"latitude": latitudes, "longitude": np.arange(0.0, 361.0, 5.0)},
+    )
+
+
+def test_issue_133_reproduction():
+    """The example from GH issue #133: a box west of Greenwich on a 0..360 grid is not NaN."""
+    lat, lon = np.arange(60.0, -61.0, -5.0), np.arange(0.0, 360.0, 5.0)
+    da = xr.DataArray(
+        np.ones((lat.size, lon.size)), dims=["latitude", "longitude"], coords={"latitude": lat, "longitude": lon}
+    )
+    west = gpd.GeoDataFrame({"id": ["west"]}, geometry=[Polygon.from_bounds(-70, -30, -40, 0)], crs="EPSG:4326")
+    assert spatial.reduce(da, west, mask_dim="id").values.tolist() == [1.0]
+    assert spatial.reduce(_to_180(da), west, mask_dim="id").values.tolist() == [1.0]
+
+
+def test_shapes_with_longitude_copies():
+    lon = np.arange(0.0, 360.0, 5.0)
+    coords = xr.DataArray(np.zeros((2, lon.size)), coords={"latitude": [0.0, 5.0], "longitude": lon}).coords
+    shapes = list(LON_CONVENTION_SHAPES.geometry)
+    for shape, expected_shifts in zip(shapes, [[360.0], [360.0], [], [], []]):
+        out = _spatial._shapes_with_longitude_copies([shape], coords, "latitude", "longitude", edge=2.5)
+        assert out[0] is shape
+        assert [copy.bounds[0] - shape.bounds[0] for copy in out[1:]] == expected_shifts
+        for copy in out[1:]:
+            assert copy.area == pytest.approx(shape.area)
+    # and the other way round, 0..360 geometries on a -180..180 grid
+    lon = np.arange(-180.0, 180.0, 5.0)
+    coords = xr.DataArray(np.zeros((2, lon.size)), coords={"latitude": [0.0, 5.0], "longitude": lon}).coords
+    out = _spatial._shapes_with_longitude_copies(shapes[3:], coords, "latitude", "longitude", edge=2.5)
+    assert [shape.bounds for shape in out] == [
+        (287.5, -32.5, 322.5, 2.5),
+        (-72.5, -32.5, -37.5, 2.5),
+        (197.5, -2.5, 232.5, 32.5),
+        (-162.5, -2.5, -127.5, 32.5),
+    ]
+
+
+def test_shapes_with_longitude_copies_empty_geometry():
+    coords = _repeated_meridian_data().coords
+    empty = Polygon()
+    assert _spatial._shapes_with_longitude_copies([empty], coords, "latitude", "longitude") == [empty]
+
+
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+def test_spatial_reduce_longitude_conventions():
+    da_0_360, da_180 = _longitude_convention_data()
+    out_0_360 = spatial.reduce(da_0_360, LON_CONVENTION_SHAPES, mask_dim="id")
+    out_180 = spatial.reduce(da_180, LON_CONVENTION_SHAPES, mask_dim="id")
+    assert not out_0_360.isnull().any()
+    assert not out_180.isnull().any()
+    xr.testing.assert_allclose(out_0_360, out_180)
+    expected_west = da_180.sel(latitude=slice(2.5, -32.5), longitude=slice(-72.5, -37.5)).mean()
+    assert out_0_360.sel(id="west").item() == pytest.approx(expected_west.item())
+    assert out_0_360.sel(id="west").item() == pytest.approx(out_0_360.sel(id="west_as_0_360").item())
+    expected_straddle = da_180.sel(latitude=slice(62.5, 37.5), longitude=slice(-12.5, 12.5)).mean()
+    assert out_0_360.sel(id="straddle_greenwich").item() == pytest.approx(expected_straddle.item())
+    expected_pacific = da_180.sel(latitude=slice(32.5, -2.5), longitude=slice(-162.5, -127.5)).mean()
+    assert out_180.sel(id="pacific_as_0_360").item() == pytest.approx(expected_pacific.item())
+
+
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+def test_spatial_reduce_longitude_conventions_latitude_weights():
+    da_0_360, da_180 = _longitude_convention_data()
+    out_0_360 = spatial.reduce(da_0_360, LON_CONVENTION_SHAPES, mask_dim="id", weights="latitude")
+    out_180 = spatial.reduce(da_180, LON_CONVENTION_SHAPES, mask_dim="id", weights="latitude")
+    assert not out_0_360.isnull().any()
+    xr.testing.assert_allclose(out_0_360, out_180)
+
+
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+@pytest.mark.parametrize("chunk", [False, True])
+def test_spatial_mask_longitude_conventions(chunk):
+    da_0_360, da_180 = _longitude_convention_data()
+    masked_0_360 = spatial.mask(da_0_360, LON_CONVENTION_SHAPES, mask_dim="id", chunk=chunk)
+    masked_180 = spatial.mask(da_180, LON_CONVENTION_SHAPES, mask_dim="id", chunk=chunk)
+    assert masked_0_360.count(["latitude", "longitude"]).values.tolist() == LON_CONVENTION_COUNTS
+    # The data and its coordinates are not changed
+    np.testing.assert_array_equal(masked_0_360.longitude.values, da_0_360.longitude.values)
+    xr.testing.assert_allclose(_to_180(masked_0_360), masked_180)
+
+
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+def test_spatial_mask_longitude_conventions_union_geometries():
+    """Geometries in both conventions, combined in a single mask."""
+    da_0_360, da_180 = _longitude_convention_data()
+    masked_0_360 = spatial.mask(da_0_360, LON_CONVENTION_SHAPES, union_geometries=True, chunk=False)
+    masked_180 = spatial.mask(da_180, LON_CONVENTION_SHAPES, union_geometries=True, chunk=False)
+    # "west" and "west_as_0_360" are the same place
+    assert masked_0_360.count().item() == sum(LON_CONVENTION_COUNTS) - LON_CONVENTION_COUNTS[3]
+    xr.testing.assert_allclose(_to_180(masked_0_360), masked_180)
+
+
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+def test_spatial_mask_longitude_conventions_irregular():
+    """The point-in-polygon masks used for irregular grids handle the conventions too."""
+    da_0_360, da_180 = _longitude_convention_data()
+    points_0_360 = da_0_360.stack(point=["latitude", "longitude"]).reset_index("point")
+    points_180 = da_180.stack(point=["latitude", "longitude"]).reset_index("point")
+    keys = {"lat_key": "latitude", "lon_key": "longitude"}
+    masked_0_360 = spatial.mask(points_0_360, LON_CONVENTION_SHAPES, mask_dim="id", chunk=False, **keys)
+    masked_180 = spatial.mask(points_180, LON_CONVENTION_SHAPES, mask_dim="id", chunk=False, **keys)
+    assert masked_0_360.count("point").values.tolist() == LON_CONVENTION_COUNTS
+    assert masked_180.count("point").values.tolist() == LON_CONVENTION_COUNTS
+
+
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+def test_rasterize_longitude_conventions():
+    da_0_360, da_180 = _longitude_convention_data()
+    for shape, count in zip(LON_CONVENTION_SHAPES.geometry, LON_CONVENTION_COUNTS):
+        mask_0_360 = _spatial.rasterize([shape], da_0_360.coords)
+        mask_180 = _spatial.rasterize([shape], da_180.coords)
+        assert mask_0_360.sum() == count
+        xr.testing.assert_equal(_to_180(mask_0_360), mask_180)
+
+
+def test_mask_contains_points_longitude_conventions():
+    da_0_360, da_180 = _longitude_convention_data()
+    for shape, count in zip(LON_CONVENTION_SHAPES.geometry, LON_CONVENTION_COUNTS):
+        mask_0_360 = _spatial.mask_contains_points([shape], da_0_360.coords)
+        mask_180 = _spatial.mask_contains_points([shape], da_180.coords)
+        assert mask_0_360.sum() == count
+        xr.testing.assert_equal(_to_180(mask_0_360).fillna(0), mask_180.fillna(0))
+
+
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+def test_rasterize_longitude_conventions_regional_grid():
+    """A regional grid in 0..360 that does not reach Greenwich, with a geometry in -180..180."""
+    lon = np.arange(250.0, 330.0, 5.0)
+    lat = np.arange(10.0, -41.0, -5.0)
+    da = xr.DataArray(np.ones((lat.size, lon.size)), coords={"latitude": lat, "longitude": lon})
+    mask_array = _spatial.rasterize([LON_CONVENTION_SHAPES.geometry[0]], da.coords)
+    assert mask_array.sum() == LON_CONVENTION_COUNTS[0]
+    assert mask_array.sel(longitude=slice(290, 320), latitude=slice(0, -30)).all()
+
+
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+def test_rasterize_longitude_conventions_repeated_meridian():
+    da = _repeated_meridian_data()
+    straddle = LON_CONVENTION_SHAPES.geometry[1]
+    mask_array = _spatial.rasterize([straddle], da.coords)
+    # 5 rows x (350, 355, 0, 5, 10 and the repeated 360)
+    assert mask_array.sum() == 30
+    assert mask_array.sel(longitude=[0.0, 360.0], latitude=50.0).values.tolist() == [1, 1]
+
+    # Narrow boxes on either copy of the meridian, inside the grid, mask both copies (PR #137 review)
+    for narrow in (Polygon.from_bounds(-1.0, 47.5, 1.0, 52.5), Polygon.from_bounds(359.0, 47.5, 361.0, 52.5)):
+        narrow_mask = _spatial.rasterize([narrow], da.coords)
+        assert narrow_mask.sum() == 2
+        assert narrow_mask.sel(longitude=[0.0, 360.0], latitude=50.0).values.tolist() == [1, 1]
+
+    # Geometries away from the repeated meridian are not given copies
+    interior = LON_CONVENTION_SHAPES.geometry[2]
+    assert _spatial._shapes_with_longitude_copies([interior], da.coords, "latitude", "longitude", edge=2.5) == [
+        interior
+    ]
+
+
+def test_mask_contains_points_repeated_meridian_narrow_box():
+    da = _repeated_meridian_data(latitudes=np.array([45.0, 50.0, 55.0]))
+    for narrow in (Polygon.from_bounds(-1.0, 47.5, 1.0, 52.5), Polygon.from_bounds(359.0, 47.5, 361.0, 52.5)):
+        mask_array = _spatial.mask_contains_points([narrow], da.coords)
+        assert mask_array.sum() == 2
+        assert mask_array.sel(longitude=[0.0, 360.0], latitude=50.0).values.tolist() == [1.0, 1.0]
+
+
+def _projected_data(units="m", start=1000.0, stop=2001.0, step=100.0, **attrs):
+    x = xr.DataArray(
+        np.arange(start, stop, step), dims=["x"], attrs={"standard_name": "projection_x_coordinate", "units": units}
+    )
+    y = xr.DataArray(
+        np.arange(start, start + 501.0, step),
+        dims=["y"],
+        attrs={"standard_name": "projection_y_coordinate", "units": units},
+    )
+    return xr.DataArray(np.ones((y.size, x.size)), dims=["y", "x"], coords={"y": y, "x": x}, attrs=attrs)
+
+
+def test_projected_coordinates_not_wrapped():
+    """Projected coordinates do not repeat every 360 units, so geometries are not copied (PR #137 review)."""
+    da = _projected_data()
+    # Extends west of x=1000; a copy moved by 360 would wrongly mask x=1300, 1400 and 1500
+    rect = Polygon.from_bounds(900.0, 1050.0, 1150.0, 1350.0)
+
+    mcp_mask = _spatial.mask_contains_points([rect], da.coords, lat_key="y", lon_key="x")
+    assert mcp_mask.sum() == 6
+    assert np.isnan(mcp_mask.sel(x=[1300.0, 1400.0, 1500.0])).all()
+
+    if rasterio_available:
+        rast_mask = _spatial.rasterize([rect], da.coords, lat_key="y", lon_key="x")
+        assert rast_mask.sum() == 6
+        assert (rast_mask.sel(x=[1300.0, 1400.0, 1500.0]) == 0).all()
+
+        masked = spatial.mask(da, gpd.GeoDataFrame(geometry=[rect]), chunk=False)
+        assert masked.count().item() == 6
+        assert masked.sel(x=[1300.0, 1400.0, 1500.0]).isnull().all()
+
+    # Projected coordinates with values that could be degrees, e.g. in km, are not copied either
+    from earthkit.transforms.spatial._tools import _is_geographic
+
+    da_km = _projected_data(units="km", start=0.0, stop=100.0, step=10.0)
+    assert not _is_geographic(da_km.coords, "y", "x")
+    rect_km = Polygon.from_bounds(-15.0, 15.0, 25.0, 35.0)
+    assert _spatial._shapes_with_longitude_copies([rect_km], da_km.coords, "y", "x") == [rect_km]
+
+
+@pytest.mark.parametrize(
+    "coords, lat_key, lon_key, expected",
+    [
+        # Geographic: standard names, units, or recognised names
+        ({"latitude": ([0.0, 10.0], {}), "longitude": ([0.0, 350.0], {})}, "latitude", "longitude", True),
+        (
+            {"lat": ([0.0], {"units": "degrees_north"}), "lon": ([-180.0], {"units": "degrees_east"})},
+            "lat",
+            "lon",
+            True,
+        ),
+        (
+            {"y": ([0.0], {"standard_name": "latitude"}), "x": ([0.0], {"standard_name": "longitude"})},
+            "y",
+            "x",
+            True,
+        ),
+        ({"y": ([0.0], {"units": "degree_N"}), "x": ([10.0], {"units": "degree_E"})}, "y", "x", True),
+        # Projected: standard names, units, values out of range, or no sign of a longitude
+        (
+            {
+                "y": ([0.0], {"standard_name": "projection_y_coordinate"}),
+                "x": ([0.0], {"standard_name": "projection_x_coordinate"}),
+            },
+            "y",
+            "x",
+            False,
+        ),
+        ({"y": ([0.0], {"units": "km"}), "x": ([10.0], {"units": "km"})}, "y", "x", False),
+        ({"latitude": ([0.0], {}), "longitude": ([1000.0], {})}, "latitude", "longitude", False),
+        ({"latitude": ([100.0], {}), "longitude": ([10.0], {})}, "latitude", "longitude", False),
+        ({"y": ([0.0], {}), "x": ([10.0], {})}, "y", "x", False),
+        # Rotated grids are not in the longitudes of the geometries
+        (
+            {
+                "rlat": ([0.0], {"standard_name": "grid_latitude"}),
+                "rlon": ([0.0], {"standard_name": "grid_longitude"}),
+            },
+            "rlat",
+            "rlon",
+            False,
+        ),
+    ],
+)
+def test_is_geographic(coords, lat_key, lon_key, expected):
+    from earthkit.transforms.spatial._tools import _is_geographic
+
+    ds = xr.Dataset(coords={name: ((name,), values, attrs) for name, (values, attrs) in coords.items()})
+    assert _is_geographic(ds.coords, lat_key, lon_key) is expected
+
+
+@pytest.mark.parametrize(
+    "attrs",
+    [
+        {"grid_mapping_name": "lambert_conformal_conic"},
+        {"crs_wkt": 'PROJCRS["WGS 84 / UTM zone 31N", BASEGEOGCRS["WGS 84"]]'},
+        {"spatial_ref": 'PROJCS["NAD83 / UTM zone 10N", GEOGCS["NAD83"]]'},
+    ],
+)
+def test_is_geographic_grid_mapping(attrs):
+    from earthkit.transforms.spatial._tools import _is_geographic
+
+    da = xr.DataArray(
+        np.zeros((2, 2)),
+        coords={"latitude": [0.0, 10.0], "longitude": [0.0, 10.0], "crs": ((), 0, attrs)},
+        dims=["latitude", "longitude"],
+    )
+    assert not _is_geographic(da.coords, "latitude", "longitude")
+    geographic = da.assign_coords(crs=((), 0, {"grid_mapping_name": "latitude_longitude"}))
+    assert _is_geographic(geographic.coords, "latitude", "longitude")
+
+
+# The areas tested on an ERA5-like grid in PR #137, with the number of grid points selected by a plain
+# inclusive latitude-longitude box, and by spatial.mask without and with all_touched. Without
+# all_touched, points on the western edge of the box are not selected: that is the rule of the
+# rasteriser, which only selects cells whose centre is inside the geometry.
+ERA5_AREAS = [
+    # (north, west, south, east), in box, mask, mask with all_touched
+    ((90, 0, -90, 360), 1038240, 1038240, 1038240),
+    ((72, -25, 34, 40), 39933, 39780, 39933),
+    ((72, -25, 45, 15), 17549, 17440, 17549),
+    ((72, 15, 45, 40), 11009, 10900, 11009),
+    ((45, -25, 34, 15), 7245, 7200, 7245),
+    ((45, 15, 34, 40), 4545, 4500, 4545),
+]
+
+
+@pytest.fixture(scope="module")
+def era5_like_grid():
+    """A random field on a regular 0.25 degree grid with longitudes from 0 to 359.75, as in ERA5 GRIB."""
+    lat = np.arange(90.0, -90.01, -0.25)
+    lon = np.arange(0.0, 360.0, 0.25)
+    return xr.DataArray(
+        np.random.default_rng(133).random((lat.size, lon.size)),
+        dims=["latitude", "longitude"],
+        coords={"latitude": lat, "longitude": lon},
+    )
+
+
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+@pytest.mark.parametrize("area, in_box, in_mask, in_mask_all_touched", ERA5_AREAS)
+def test_spatial_mask_era5_like_areas(era5_like_grid, area, in_box, in_mask, in_mask_all_touched):
+    north, west, south, east = area
+    area_dict = {"north": north, "west": west, "south": south, "east": east}
+    # The reference: the points inside the inclusive box
+    assert spatial.select_area(era5_like_grid, area).count().item() == in_box
+    assert spatial.mask(era5_like_grid, area=area_dict, chunk=False).count().item() == in_mask
+    masked_all_touched = spatial.mask(era5_like_grid, area=area_dict, chunk=False, all_touched=True)
+    assert masked_all_touched.count().item() == in_mask_all_touched
+    # With all_touched the mask is the inclusive box, so the weighted means agree with the box's
+    expected = spatial.reduce(spatial.select_area(era5_like_grid, area), weights="latitude")
+    reduced = spatial.reduce(era5_like_grid, area=area_dict, weights="latitude", all_touched=True)
+    assert reduced.item() == pytest.approx(expected.item())
+
+
+@pytest.mark.parametrize(
+    "west, east, expected_west, expected_east",
+    [
+        (170, -170, 170, 190),
+        (320, 40, 320, 400),
+        (-40, -80, -40, 280),
+        # west more than a whole turn east of east
+        (540, -170, 540, 550),
+        (500, 100, 500, 820),
+    ],
+)
+def test_area_to_geodataframe_west_greater_than_east(west, east, expected_west, expected_east):
+    """The box extends eastward from west around to east."""
+    gdf = _spatial._area_to_geodataframe({"north": 10, "south": -10, "west": west, "east": east})
+    assert gdf.geometry[0].bounds == (expected_west, -10, expected_east, 10)
+
+
+# The cases of PR #147, plus boxes whose west is more than a whole turn east of their east
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+@pytest.mark.parametrize(
+    "grid_longitudes",
+    [np.arange(-180, 180, 30), np.arange(0, 360, 30)],
+    ids=["grid from -180 to 180", "grid from 0 to 360"],
+)
+@pytest.mark.parametrize(
+    "west, east, expected",
+    [
+        (140, -140, [150, 180, 210]),
+        (320, 40, [330, 0, 30]),
+        (-40, -80, [330, *range(0, 271, 30)]),
+        (530, -160, [180]),
+        (500, 100, [*range(150, 331, 30), *range(0, 91, 30)]),
+    ],
+    ids=[
+        "across the anti-meridian",
+        "across Greenwich",
+        "nearly all the way around",
+        "west a whole turn east of east",
+        "nearly all the way around, west a whole turn east of east",
+    ],
+)
+def test_area_with_west_greater_than_east_wraps_around(grid_longitudes, west, east, expected):
+    latitudes = [60, 0, -60]
+    data = xr.DataArray(
+        np.ones((len(latitudes), len(grid_longitudes))),
+        dims=["latitude", "longitude"],
+        coords={"latitude": latitudes, "longitude": grid_longitudes},
+    )
+    result = spatial.mask(data, area={"north": 30, "south": -30, "east": east, "west": west}, chunk=False)
+    inside = result.notnull().squeeze()
+    assert not inside.sel(latitude=[60, -60]).any()
+    assert sorted(inside.longitude[inside.sel(latitude=0)].values % 360) == sorted(expected)
+
+
+@pytest.mark.skipif(not rasterio_available, reason="rasterio is not available")
+@pytest.mark.parametrize("area_west, area_east", [(167.5, -167.5), (167.5, 192.5), (-192.5, -167.5)])
+def test_spatial_mask_area_crossing_anti_meridian(area_west, area_east):
+    """An area across the anti-meridian, given with west > east or continuously, in both conventions."""
+    da_0_360, da_180 = _longitude_convention_data()
+    area = {"north": 12.5, "south": -12.5, "west": area_west, "east": area_east}
+    masked_0_360 = spatial.mask(da_0_360, area=area, chunk=False)
+    masked_180 = spatial.mask(da_180, area=area, chunk=False)
+    # 5 latitudes x 5 longitudes, 170 to 190 (or -170)
+    assert masked_0_360.count().item() == 25
+    xr.testing.assert_allclose(_to_180(masked_0_360), masked_180)
+    expected = da_0_360.sel(latitude=slice(12.5, -12.5), longitude=slice(167.5, 192.5)).mean()
+    assert spatial.reduce(da_0_360, area=area).item() == pytest.approx(expected.item())
+    assert spatial.reduce(da_180, area=area).item() == pytest.approx(expected.item())
