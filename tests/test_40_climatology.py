@@ -488,6 +488,16 @@ def test_anomaly_monthly_clim_no_freq_broadcasts_to_original_shape():
     assert "time" in anom.dims
 
 
+def test_anomaly_seasonal_clim_subtracts_the_climatology_of_each_season():
+    """Each time step is compared with the climatology of its season, as for a monthly climatology."""
+    da = _make_daily_clim_da()
+    clim = climatology.mean(da, frequency="season")
+    anom = climatology.anomaly(da, clim)
+    expected = da - clim.sel(season=da["time"].dt.season).drop_vars("season")
+    assert anom.dims == da.dims
+    np.testing.assert_allclose(anom.values, expected.values)
+
+
 def test_anomaly_scalar_clim_no_freq_subtracts_scalar():
     """Overall (scalar) climatology with no anomaly frequency subtracts the scalar from the input.
 
