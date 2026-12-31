@@ -697,7 +697,7 @@ def convolve(
     time_dim: str | None = None,
     remove_partial_periods: bool = False,
     *,
-    how_method: fourier.MethodT = "auto",
+    how_method: fourier.ConvolveMethodT = "auto",
     how_label: str | None = None,
 ) -> xr.Dataset | xr.DataArray:
     """Centred convolution along the time dimension.

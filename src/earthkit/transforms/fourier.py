@@ -1095,11 +1095,11 @@ def ifftshift(
 # Filtering
 # ------------------------------------------------------------------------------------------
 DataT = T.TypeVar("DataT", xr.DataArray, xr.Dataset)
-BoundaryT = T.Literal["zeropad", "periodic"]
-MethodT = T.Literal["auto", "direct", "fft"]
+ConvolveBoundaryT = T.Literal["zeropad", "periodic"]
+ConvolveMethodT = T.Literal["auto", "direct", "fft"]
 
 #: The combinations of method and boundary that :func:`convolve` implements.
-_METHODS: tuple[tuple[str, str], ...] = (
+_CONVOLVE_METHODS: tuple[tuple[str, str], ...] = (
     ("direct", "zeropad"),
     ("fft", "zeropad"),
     ("fft", "periodic"),
@@ -1216,8 +1216,8 @@ def convolve(
     window: ArrayLike,
     dim: str,
     *,
-    how_boundary: BoundaryT = "zeropad",
-    how_method: MethodT = "auto",
+    how_boundary: ConvolveBoundaryT = "zeropad",
+    how_method: ConvolveMethodT = "auto",
     how_label: str | None = None,
 ) -> DataT:
     r"""Convolve an xarray.dataarray or xarray.dataset with a 1-D window along a dimension.
@@ -1294,8 +1294,8 @@ def _convolve_dataarray(
     window: ArrayLike,
     dim: str,
     *,
-    how_boundary: BoundaryT = "zeropad",
-    how_method: MethodT = "auto",
+    how_boundary: ConvolveBoundaryT = "zeropad",
+    how_method: ConvolveMethodT = "auto",
     how_label: str | None = None,
 ) -> xr.DataArray:
     """Convolve a data array with a 1-D window along a single dimension, see :func:`convolve`."""
@@ -1314,14 +1314,14 @@ def _convolve_dataarray(
         is_float = dataarray.dtype.kind == "f" or kernel.dtype.kind == "f"
         is_multi_chunked = len(dataarray.chunksizes.get(dim, ())) > 1
         how_method = "fft" if is_float and not is_multi_chunked else "direct"
-        if (how_method, how_boundary) not in _METHODS:
+        if (how_method, how_boundary) not in _CONVOLVE_METHODS:
             raise RuntimeError(
                 f"Unable to auto-select a method for input and boundary {how_boundary!r}. "
                 "Please select a method and boundary combination explicitly."
             )
 
-    if (how_method, how_boundary) not in _METHODS:
-        available = ", ".join(f"{m!r} and {b!r}" for m, b in _METHODS)
+    if (how_method, how_boundary) not in _CONVOLVE_METHODS:
+        available = ", ".join(f"{m!r} and {b!r}" for m, b in _CONVOLVE_METHODS)
         raise ValueError(
             f"Unsupported combination of method and boundary: {how_method!r} and {how_boundary!r}. "
             f"Available combinations are: {available}"
@@ -1346,7 +1346,7 @@ def _convolve_direct_zeropad(dataarray: xr.DataArray, kernel: T.Any, dim: str) -
     )
 
 
-def _convolve_fft(dataarray: xr.DataArray, kernel: T.Any, dim: str, how_boundary: BoundaryT) -> xr.DataArray:
+def _convolve_fft(dataarray: xr.DataArray, kernel: T.Any, dim: str, how_boundary: ConvolveBoundaryT) -> xr.DataArray:
     """FFT-based convolution, with a zero-padded or periodic boundary.
 
     The spectrum of the data is multiplied by the spectrum of the window. Zero-padding uses a
