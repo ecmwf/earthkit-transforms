@@ -43,6 +43,7 @@ from ._aggregate import (
     sum,
 )
 from ._fourier import (
+    convolve,
     fft,
     fftfreq,
     fftshift,
@@ -84,6 +85,7 @@ __all__ = [
     "standardise_time",
     "accumulation_to_rate",
     "deaccumulate",
+    "convolve",
     "rank",
     "fft",
     "ifft",

@@ -648,6 +648,48 @@ def test_temporal_lowpass_filters_along_time_with_a_cutoff_in_hz():
     xr.testing.assert_equal(result["time"], da["time"])
 
 
+def test_lowpass_keeps_coordinates_along_the_dimension_and_precision():
+    climatology, slow = _daily_climatology()
+    climatology = climatology.astype("float32").assign_coords(month=("dayofyear", (np.arange(365) // 31) + 1))
+    result = _fourier.lowpass(climatology, "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    assert result.dtype == np.float32
+    xr.testing.assert_identical(result.coords.to_dataset(), climatology.coords.to_dataset())
+    np.testing.assert_allclose(result.values, slow, atol=1e-3)
+
+
+def test_lowpass_dask_stays_lazy_and_matches_numpy():
+    pytest.importorskip("dask")
+    climatology, _ = _daily_climatology()
+    data = (climatology * xr.DataArray([1.0, 2.0, 3.0], dims="lat")).chunk({"lat": 1})
+    result = _fourier.lowpass(data, "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    assert result.chunks is not None
+    expected = _fourier.lowpass(data.compute(), "dayofyear", cutoff=12, sample_spacing=1 / 365)
+    xr.testing.assert_allclose(result.compute(), expected)
+
+
+def test_lowpass_is_a_periodic_convolution():
+    # An ideal low-pass filter is a periodic convolution with the inverse transform of its response
+    climatology, _ = _daily_climatology()
+    n = climatology.sizes["dayofyear"]
+    response = np.fft.rfftfreq(n, d=1 / n) <= 12
+    window = np.roll(np.fft.irfft(response, n=n), (n - 1) // 2)
+    convolved = _fourier.convolve(climatology, window, "dayofyear", how_method="fft", how_boundary="periodic")
+    result = _fourier.lowpass(climatology, "dayofyear", cutoff=12, sample_spacing=1 / n)
+    xr.testing.assert_allclose(result, convolved)
+
+
+def test_lowpass_raises_for_missing_dimension():
+    climatology, _ = _daily_climatology()
+    with pytest.raises(ValueError, match="not found"):
+        _fourier.lowpass(climatology, "time", cutoff=12)
+
+
+def test_temporal_lowpass_does_not_accept_time_shift():
+    climatology, _ = _daily_climatology()
+    with pytest.raises(TypeError):
+        ekt.temporal.lowpass(climatology, cutoff=12, time_dim="dayofyear", time_shift="1h")
+
+
 # ------------------------------------------------------------------------------------------
 # The dimension order of the input is maintained by every transform
 # ------------------------------------------------------------------------------------------
