@@ -503,7 +503,7 @@ def reduce(
     mask_arrays: xr.DataArray | list[xr.DataArray] | None = None,
     area: dict | None = None,
     **kwargs,
-) -> xr.Dataset | xr.DataArray:
+) -> xr.Dataset | xr.DataArray | pd.DataFrame:
     """Apply a shape object to an xarray.DataArray object using the specified 'how' method.
 
     Geospatial coordinates are reduced to a dimension representing the list of features in the shape object.
@@ -557,9 +557,10 @@ def reduce(
 
     Returns
     -------
-    xarray.Dataset | xarray.DataArray
+    xarray.Dataset | xarray.DataArray | pandas.DataFrame
         A data array with dimensions `features` + `data.dims not in 'lat','lon'`.
-        Each slice of layer corresponds to a feature in layer.
+        Each slice of layer corresponds to a feature in layer. With
+        ``return_as="pandas"``, the reduced values are returned as columns.
 
     """
     assert not (geodataframe is not None and mask_arrays is not None), (
@@ -570,9 +571,9 @@ def reduce(
     else:
         _mask_arrays = None
 
+    return_as: str = kwargs.pop("return_as", "xarray")
     if isinstance(dataarray, xr.Dataset):
-        return_as: str = kwargs.pop("return_as", "xarray")
-        if return_as in ["xarray"]:
+        if return_as == "xarray":
             out_ds = xr.Dataset().assign_attrs(dataarray.attrs)
             for var in dataarray.data_vars:
                 out_da = _reduce_dataarray_as_xarray(
@@ -594,10 +595,12 @@ def reduce(
                     else:
                         out = pd.merge(out, _out)
             return out
-        else:
-            raise TypeError("Return as type not recognised or incompatible with inputs")
-    else:
+    elif return_as == "xarray":
         return _reduce_dataarray_as_xarray(dataarray, geodataframe=geodataframe, mask_arrays=_mask_arrays, **kwargs)
+    elif "pandas" in return_as:
+        return _reduce_dataarray_as_pandas(dataarray, geodataframe=geodataframe, mask_arrays=_mask_arrays, **kwargs)
+
+    raise TypeError("Return as type not recognised or incompatible with inputs")
 
 
 def _reduce_dataarray_as_xarray(
